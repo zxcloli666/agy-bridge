@@ -15,6 +15,7 @@ use agy_bridge::store::Store;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    Config::load_dotenv();
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,agy_bridge=info"));
     tracing_subscriber::fmt()

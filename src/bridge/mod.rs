@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use dashmap::{DashMap, DashSet};
+use dashmap::DashMap;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Semaphore, mpsc};
@@ -14,10 +14,10 @@ use uuid::Uuid;
 
 use crate::acp::client::AcpSupervisor;
 use crate::acp::protocol::{
-    AcpMcpServerHttp, AcpPromptBlock, AcpResource, AcpSessionEvent, AcpUsage,
+    AcpMcpServerHttp, AcpModelInfo, AcpPromptBlock, AcpResource, AcpSessionEvent, AcpUsage,
 };
 use crate::anthropic::error::ApiError;
-use crate::anthropic::models::ModelMapper;
+use crate::anthropic::models::{ModelMapper, ResolvedModel};
 use crate::anthropic::tokens::estimate_text_tokens;
 use crate::anthropic::types::{
     ContentBlock, DocumentSource, ImageSource, Message, MessageContent, MessagesRequest,
@@ -239,8 +239,9 @@ pub struct BridgeEngine {
     concurrency: Arc<Semaphore>,
     /// Per-ACP-session mutex so concurrent requests on the same session serialize cleanly.
     session_locks: DashMap<String, Arc<Mutex<()>>>,
-    /// ACP sessions currently executing or parked mid-tool-call (never reused via prefix match).
-    busy_sessions: DashSet<String>,
+    /// ACP sessions currently executing or parked mid-tool-call -> active `agy_model_id`
+    /// (never reused via prefix match; also lets sub-requests avoid same-family concurrent 429s).
+    busy_sessions: DashMap<String, String>,
     /// Parked turns waiting for a client `tool_result` (indexed by `tool_use_id`).
     parked_turns: DashMap<String, Arc<TurnBroker>>,
     /// Active MCP token -> latest `agy_session_id` mapping.
@@ -282,7 +283,7 @@ impl BridgeEngine {
             http_client,
             concurrency: Arc::new(Semaphore::new(max_conc)),
             session_locks: DashMap::new(),
-            busy_sessions: DashSet::new(),
+            busy_sessions: DashMap::new(),
             parked_turns: DashMap::new(),
             session_mcp_tokens: DashMap::new(),
             open_session_lru: Mutex::new(std::collections::VecDeque::new()),
@@ -410,7 +411,7 @@ impl BridgeEngine {
 
         // 2. Normal turn (or fresh conversation / branch / post-restart resume)
         let available_models = self.acp.available_models().await;
-        let resolved_model = self.mapper.resolve(
+        let mut resolved_model = self.mapper.resolve(
             &req.model,
             req.thinking.as_ref(),
             req.output_config.as_ref(),
@@ -423,6 +424,38 @@ impl BridgeEngine {
             .map(SystemPrompt::to_plain_text)
             .unwrap_or_default();
         let (active_tools, has_server_web_tools) = partition_tools(&req);
+
+        // Antigravity can rate-limit (429 RESOURCE_EXHAUSTED) burst helper sub-requests on the same
+        // model family while a parent session is parked mid-tool-call (e.g. Claude Desktop's
+        // `WebSearch` and `WebFetch` sub-requests fired on the parent's model). Route server-side
+        // web searches and tool-less helper sub-requests (only while a parent tool turn is parked!)
+        // onto a fast non-conflicting family, while keeping real parallel user chats/subagents on
+        // their requested model!
+        let is_parked_helper_subrequest =
+            req.messages.len() == 1 && active_tools.is_empty() && !self.parked_turns.is_empty();
+        if has_server_web_tools || is_parked_helper_subrequest {
+            let busy_models: Vec<String> = self
+                .busy_sessions
+                .iter()
+                .map(|entry| entry.value().clone())
+                .collect();
+            if let Some(alt) = pick_non_conflicting_helper_model(
+                &resolved_model.agy_model_id,
+                &busy_models,
+                &available_models,
+                has_server_web_tools,
+            ) {
+                info!(
+                    original = %resolved_model.agy_model_id,
+                    chosen = %alt.agy_model_id,
+                    has_server_web = has_server_web_tools,
+                    busy_count = busy_models.len(),
+                    "Routing sub-request / web search to non-conflicting model to avoid concurrent 429"
+                );
+                resolved_model = alt;
+            }
+        }
+
         let system_hash = compute_system_hash(&system_text, req.output_config.as_ref());
         let tools_hash = compute_tools_hash(&active_tools);
 
@@ -442,7 +475,7 @@ impl BridgeEngine {
                 self.store
                     .find_session_by_prefix(&prefix_hash, &system_hash, &tools_hash)
             {
-                if self.busy_sessions.contains(&rec.agy_session_id) {
+                if self.busy_sessions.contains_key(&rec.agy_session_id) {
                     warn!(
                         session_id = %rec.agy_session_id,
                         "Skipping busy ACP session; creating fresh session instead"
@@ -635,15 +668,15 @@ impl BridgeEngine {
     }
 
     async fn touch_open_session(&self, session_id: &str) {
-        const MAX_OPEN_ACP_SESSIONS: usize = 8;
+        let max_open_acp_sessions = self.config.max_concurrency.max(16);
         let to_evict: Vec<String> = {
             let mut lru = self.open_session_lru.lock().await;
             lru.retain(|s| s != session_id);
             lru.push_back(session_id.to_string());
             let mut evicted = Vec::new();
-            while lru.len() > MAX_OPEN_ACP_SESSIONS {
+            while lru.len() > max_open_acp_sessions {
                 if let Some(candidate) = lru.front().cloned() {
-                    if self.busy_sessions.contains(&candidate) {
+                    if self.busy_sessions.contains_key(&candidate) {
                         // Don't evict an actively running/parked session
                         break;
                     }
@@ -674,7 +707,8 @@ impl BridgeEngine {
     ) {
         let engine = self.clone();
         let sid = broker.agy_session_id.clone();
-        self.busy_sessions.insert(sid.clone());
+        self.busy_sessions
+            .insert(sid.clone(), broker.model_used.clone());
 
         tokio::spawn(async move {
             let lock = engine.session_lock(&sid);
@@ -1404,6 +1438,94 @@ fn extract_last_user_tool_results(messages: &[Message]) -> Vec<(String, Extracte
     out
 }
 
+/// Maps an `agy` model ID to its backend quota family so concurrent sub-requests
+/// (such as Claude Desktop's `WebSearch` and `WebFetch` helper calls) never collide
+/// with a suspended parent session on the same model family.
+fn model_family_key(model_id: &str) -> &'static str {
+    let lower = model_id.to_ascii_lowercase();
+    if lower.contains("orchestrator") || lower.contains("neon") {
+        "neon"
+    } else if lower.contains("carbon") {
+        "carbon"
+    } else if lower.contains("hydrogen") {
+        "hydrogen"
+    } else if lower.contains("opus") {
+        "claude-opus"
+    } else if lower.contains("sonnet") {
+        "claude-sonnet"
+    } else {
+        "other"
+    }
+}
+
+/// Picks a fast, non-conflicting model for server-side `web_search_*` requests or
+/// 1-shot helper sub-requests (`WebFetch`) when the requested model family already has
+/// an active/suspended in-flight session.
+fn pick_non_conflicting_helper_model(
+    requested_agy_model: &str,
+    busy_models: &[String],
+    available: &[AcpModelInfo],
+    has_server_web_tools: bool,
+) -> Option<ResolvedModel> {
+    if available.is_empty() {
+        return None;
+    }
+
+    let req_family = model_family_key(requested_agy_model);
+    let busy_families: std::collections::HashSet<&'static str> =
+        busy_models.iter().map(|m| model_family_key(m)).collect();
+
+    let family_is_busy = busy_families.contains(req_family);
+    let force_fast_web_model = has_server_web_tools
+        && (family_is_busy
+            || requested_agy_model
+                .to_ascii_lowercase()
+                .contains("orchestrator"));
+
+    if !family_is_busy && !force_fast_web_model {
+        return None;
+    }
+
+    // Prefer fast, search-capable models with generous concurrency & low latency
+    const PREFERRED: &[(&str, &str)] = &[
+        ("gemini-4-hydrogen-medium", "medium"),
+        ("gemini-4-carbon-medium", "medium"),
+        ("gemini-4-hydrogen-low", "low"),
+        ("gemini-4-carbon-low", "low"),
+        ("claude-sonnet-5-5-medium", "medium"),
+        ("gemini-4-neon-low", "low"),
+    ];
+
+    // Pass 1: pick a preferred model from a family that has NO busy sessions right now
+    for (cand, level) in PREFERRED {
+        if busy_families.contains(model_family_key(cand)) {
+            continue;
+        }
+        if let Some(m) = available
+            .iter()
+            .find(|m| m.model_id.eq_ignore_ascii_case(cand))
+        {
+            return Some(ResolvedModel {
+                agy_model_id: m.model_id.clone(),
+                thought_level: Some((*level).to_string()),
+            });
+        }
+    }
+
+    // Pass 2: any available model from a non-busy family
+    if let Some(m) = available
+        .iter()
+        .find(|m| !busy_families.contains(model_family_key(&m.model_id)))
+    {
+        return Some(ResolvedModel {
+            agy_model_id: m.model_id.clone(),
+            thought_level: Some("medium".to_string()),
+        });
+    }
+
+    None
+}
+
 /// Splits incoming Anthropic tools into:
 /// - Client-executed tools (exposed through our internal loopback MCP server)
 /// - Whether Anthropic server-side web tools (`web_search_*` / `web_fetch_*`) were requested
@@ -1434,6 +1556,23 @@ fn partition_tools(req: &MessagesRequest) -> (Vec<ToolDefinition>, bool) {
         }
     }
     (client_tools, has_server_web)
+}
+
+/// Strips Anthropic client-internal billing telemetry lines (e.g. `x-anthropic-billing-header: ...`)
+/// injected by Claude Code / Claude Desktop that carry no model instructions and trigger upstream
+/// 429 errors when placed inside `_meta.antigravity.systemPrompt.append`.
+fn sanitize_client_system_prompt(raw: &str) -> String {
+    raw.lines()
+        .filter(|line| {
+            !line
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("x-anthropic-billing-header:")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
 }
 
 /// Splits system instructions into:
@@ -1485,20 +1624,16 @@ fn build_bridge_system_prompt(
         }
     }
 
-    if !user_system.trim().is_empty() {
-        // Large system prompts (> 1.5KB, e.g., Claude Desktop / Claude Code) hang `agy acp`
-        // if placed in `systemPrompt.append`, AND bust Antigravity's base KV cache.
-        // Passing them inline on Turn 1 is 10x faster and stays KV-cached for Turn 2..N!
-        if user_system.len() <= 1500
-            && short_append.iter().map(|s| s.len()).sum::<usize>() + user_system.len() <= 2000
-        {
-            short_append.push(user_system.to_string());
-        } else {
-            inline_parts.push(format!(
-                "<system_instructions>\n{}\n</system_instructions>\n\nFollow the <system_instructions> above carefully for this entire conversation.",
-                user_system.trim()
-            ));
-        }
+    let cleaned_system = sanitize_client_system_prompt(user_system);
+    if !cleaned_system.is_empty() {
+        // Always pass client `system` inline in Turn 1's `<system_instructions>` instead of
+        // `_meta.antigravity.systemPrompt.append`: keeps Antigravity's base system prompt
+        // KV-cached across sessions, avoids hangs on large prompts, and prevents upstream 429s
+        // triggered by client-specific metadata inside `systemPrompt.append` (e.g. WebSearch/WebFetch).
+        inline_parts.push(format!(
+            "<system_instructions>\n{}\n</system_instructions>\n\nFollow the <system_instructions> above carefully for this entire conversation.",
+            cleaned_system
+        ));
     }
 
     let append = short_append.join("\n\n");
@@ -2058,5 +2193,64 @@ mod tests {
         let results = extract_last_user_tool_results(&msgs);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].0, "toolu_123");
+    }
+
+    #[test]
+    fn routes_concurrent_web_search_and_fetch_off_busy_model_family() {
+        let avail = vec![
+            AcpModelInfo {
+                model_id: "gemini-4-neon-high".into(),
+                name: "Gemini 4 Neon (High)".into(),
+            },
+            AcpModelInfo {
+                model_id: "gemini-pro-orchestrator-neon".into(),
+                name: "Orchestrator (Neon)".into(),
+            },
+            AcpModelInfo {
+                model_id: "gemini-4-hydrogen-medium".into(),
+                name: "Gemini 4 Hydrogen (Medium)".into(),
+            },
+            AcpModelInfo {
+                model_id: "gemini-4-carbon-medium".into(),
+                name: "Gemini 4 Carbon (Medium)".into(),
+            },
+        ];
+
+        // 1. Standalone WebFetch when nothing is busy stays on requested model
+        assert!(
+            pick_non_conflicting_helper_model("gemini-4-neon-high", &[], &avail, false).is_none()
+        );
+
+        // 2. Concurrent WebFetch while parent Neon session is suspended moves to Hydrogen
+        let busy_neon = vec!["gemini-4-neon-high".to_string()];
+        let alt =
+            pick_non_conflicting_helper_model("gemini-4-neon-high", &busy_neon, &avail, false)
+                .unwrap();
+        assert_eq!(alt.agy_model_id, "gemini-4-hydrogen-medium");
+
+        // 3. Concurrent WebSearch while parent Hydrogen session is suspended moves to Carbon
+        let busy_hydrogen = vec!["gemini-4-hydrogen-high".to_string()];
+        let alt2 = pick_non_conflicting_helper_model(
+            "gemini-4-hydrogen-high",
+            &busy_hydrogen,
+            &avail,
+            true,
+        )
+        .unwrap();
+        assert_eq!(alt2.agy_model_id, "gemini-4-carbon-medium");
+
+        // 4. WebSearch on Orchestrator always moves to fast Hydrogen even when idle
+        let alt3 =
+            pick_non_conflicting_helper_model("gemini-pro-orchestrator-neon", &[], &avail, true)
+                .unwrap();
+        assert_eq!(alt3.agy_model_id, "gemini-4-hydrogen-medium");
+    }
+
+    #[test]
+    fn sanitize_client_system_prompt_strips_anthropic_billing_header() {
+        let raw = "x-anthropic-billing-header: cc_version=2.1.341.66b; cc_entrypoint=claude-desktop-3p;\n\nYou are an assistant for performing a web search.";
+        let cleaned = sanitize_client_system_prompt(raw);
+        assert_eq!(cleaned, "You are an assistant for performing a web search.");
+        assert!(!cleaned.contains("x-anthropic-billing-header"));
     }
 }

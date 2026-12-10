@@ -26,6 +26,10 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn load_dotenv() {
+        load_dotenv_if_present();
+    }
+
     pub fn from_env() -> anyhow::Result<Self> {
         load_dotenv_if_present();
         let host = std::env::var("AGY_BRIDGE_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());

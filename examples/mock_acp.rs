@@ -242,7 +242,8 @@ async fn main() {
                     sess.turns.push(joined.clone());
                     turn_num = sess.turns.len();
                     mcp_url = sess.mcp_url.clone();
-                    sys_has_marker = sess.system_prompt.contains("PIRATE_MODE");
+                    sys_has_marker = sess.system_prompt.contains("PIRATE_MODE")
+                        || sess.turns.iter().any(|t| t.contains("PIRATE_MODE"));
                     prev_turns = sess.turns.clone();
                 }
 

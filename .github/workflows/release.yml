@@ -203,7 +203,7 @@ jobs:
           cache-to: type=gha,mode=max
 
   release-binaries:
-    name: Build Release Binary (${{ matrix.target }})
+    name: Build Release Binaries
     needs: plan
     if: needs.plan.outputs.should_release == 'true'
     runs-on: ${{ matrix.os }}
