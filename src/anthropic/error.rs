@@ -1,5 +1,5 @@
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 
@@ -8,6 +8,8 @@ pub struct ApiError {
     pub status: StatusCode,
     pub error_type: &'static str,
     pub message: String,
+    pub retry_after_secs: Option<u64>,
+    pub agy_model: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -30,6 +32,8 @@ impl ApiError {
             status: StatusCode::BAD_REQUEST,
             error_type: "invalid_request_error",
             message: msg.into(),
+            retry_after_secs: None,
+            agy_model: None,
         }
     }
 
@@ -38,6 +42,8 @@ impl ApiError {
             status: StatusCode::UNAUTHORIZED,
             error_type: "authentication_error",
             message: msg.into(),
+            retry_after_secs: None,
+            agy_model: None,
         }
     }
 
@@ -46,14 +52,22 @@ impl ApiError {
             status: StatusCode::NOT_FOUND,
             error_type: "not_found_error",
             message: msg.into(),
+            retry_after_secs: None,
+            agy_model: None,
         }
     }
 
     pub fn rate_limit(msg: impl Into<String>) -> Self {
+        Self::rate_limit_with_retry(msg, 60)
+    }
+
+    pub fn rate_limit_with_retry(msg: impl Into<String>, retry_after_secs: u64) -> Self {
         Self {
             status: StatusCode::TOO_MANY_REQUESTS,
             error_type: "rate_limit_error",
             message: msg.into(),
+            retry_after_secs: Some(retry_after_secs.max(1)),
+            agy_model: None,
         }
     }
 
@@ -62,6 +76,8 @@ impl ApiError {
             status: StatusCode::SERVICE_UNAVAILABLE,
             error_type: "overloaded_error",
             message: msg.into(),
+            retry_after_secs: None,
+            agy_model: None,
         }
     }
 
@@ -70,7 +86,14 @@ impl ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             error_type: "api_error",
             message: msg.into(),
+            retry_after_secs: None,
+            agy_model: None,
         }
+    }
+
+    pub fn with_agy_model(mut self, model: impl Into<String>) -> Self {
+        self.agy_model = Some(model.into());
+        self
     }
 
     pub fn to_sse_json(&self) -> String {
@@ -105,6 +128,22 @@ impl IntoResponse for ApiError {
                 message: &self.message,
             },
         };
-        (self.status, Json(body)).into_response()
+        let mut resp = (self.status, Json(body)).into_response();
+        if let Some(secs) = self.retry_after_secs {
+            if let Ok(val) = HeaderValue::from_str(&secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            resp.headers_mut().insert(
+                HeaderName::from_static("x-agy-rate-limited"),
+                HeaderValue::from_static("true"),
+            );
+        }
+        if let Some(ref model) = self.agy_model {
+            if let Ok(val) = HeaderValue::from_str(model) {
+                resp.headers_mut()
+                    .insert(HeaderName::from_static("x-agy-model"), val);
+            }
+        }
+        resp
     }
 }

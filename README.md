@@ -14,7 +14,7 @@
 
 **English** · [**Русский**](README.ru.md)
 
-[Why this exists](#why-this-exists) · [Quick Start (60s)](#quick-start-in-60-seconds) · [Claude Desktop](#use-with-claude-desktop-no-anthropic-account-needed) · [Claude Code](#use-with-claude-code) · [Model Routing](#custom-model-routing) · [FAQ](#faq) · [Technical Docs](TECHNICAL.md)
+[Why this exists](#why-this-exists) · [Quick Start (60s)](#quick-start-in-60-seconds) · [Claude Desktop](#use-with-claude-desktop-no-anthropic-account-needed) · [Claude Code](#use-with-claude-code) · [API & VPS Guide](API.md) · [Model Routing](#custom-model-routing) · [FAQ](#faq) · [Technical Docs](TECHNICAL.md)
 
 </div>
 
@@ -223,6 +223,7 @@ Never. `agy-bridge` runs 100% locally on `127.0.0.1` and talks directly to the `
 
 ## Documentation & License
 
-- **Architecture, API endpoints, MCP tool bridge & benchmarks**: [TECHNICAL.md](TECHNICAL.md)
+- **API & Self-Hosting (Docker / VPS / SDKs / 429 handling)**: [API.md](API.md)
+- **Architecture, ACP internals, MCP tool bridge & benchmarks**: [TECHNICAL.md](TECHNICAL.md)
 - **Configuration reference**: [.env.example](.env.example)
 - **License**: [MIT](LICENSE)

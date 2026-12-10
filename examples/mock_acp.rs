@@ -252,6 +252,43 @@ async fn main() {
                     std::process::exit(42);
                 }
 
+                // Special directive: simulate upstream `agy` textual 429 RESOURCE_EXHAUSTED error!
+                if joined.contains("TRIGGER_RATE_LIMIT") {
+                    write_msg(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": {
+                                        "type": "text",
+                                        "text": "API error: transport error (ResourceExhausted, HTTP 429): RESOURCE_EXHAUSTED (code 429): retry after 45s."
+                                    }
+                                }
+                            }
+                        }),
+                    );
+                    write_msg(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "stopReason": "end_turn",
+                                "usage": {
+                                    "inputTokens": 0,
+                                    "outputTokens": 23,
+                                    "totalTokens": 23
+                                }
+                            }
+                        }),
+                    );
+                    continue;
+                }
+
                 // Emit thinking chunk first
                 write_msg(
                     &mut stdout,

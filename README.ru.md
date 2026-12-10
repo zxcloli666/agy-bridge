@@ -14,7 +14,7 @@
 
 [**English**](README.md) · **Русский**
 
-[Зачем это нужно](#зачем-это-нужно) · [Старт за 60 секунд](#старт-за-60-секунд) · [Claude Desktop](#настройка-claude-desktop-без-аккаунта-anthropic) · [Claude Code](#настройка-claude-code) · [Роутинг моделей](#свой-роутинг-моделей) · [FAQ](#частые-вопросы) · [Техническая дока](TECHNICAL.md)
+[Зачем это нужно](#зачем-это-нужно) · [Старт за 60 секунд](#старт-за-60-секунд) · [Claude Desktop](#настройка-claude-desktop-без-аккаунта-anthropic) · [Claude Code](#настройка-claude-code) · [API и деплой на сервер](API.md) · [Роутинг моделей](#свой-роутинг-моделей) · [FAQ](#частые-вопросы) · [Техническая дока](TECHNICAL.md)
 
 </div>
 
@@ -223,6 +223,7 @@ AGY_BRIDGE_DEFAULT_MODEL=gemini-4-hydrogen-medium
 
 ## Документация и лицензия
 
-- **Архитектура, API-эндпоинты, MCP-мост и тесты**: [TECHNICAL.md](TECHNICAL.md)
+- **Гайд по API и деплою в Docker на сервер (VPS / HTTPS / SDK / обработка 429)**: [API.md](API.md)
+- **Архитектура, внутренности ACP, MCP-мост и тесты**: [TECHNICAL.md](TECHNICAL.md)
 - **Справочник переменных окружения**: [.env.example](.env.example)
 - **Лицензия**: [MIT](LICENSE)

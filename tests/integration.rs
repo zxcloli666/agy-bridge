@@ -623,3 +623,96 @@ async fn test_crash_recovery_and_batches_and_legacy_complete() {
     assert_eq!(lines[1]["custom_id"], "item-2");
     assert_eq!(lines[1]["result"]["type"], "succeeded");
 }
+
+#[tokio::test]
+async fn test_rate_limit_detection_headers_and_sse_error() {
+    let srv = TestServer::start(None).await;
+
+    // 1. Normal non-streaming response carries diagnostic x-agy-* headers
+    let ok_resp = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 64,
+            "stream": false,
+            "messages": [{"role": "user", "content": "Hello headers"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), 200);
+    assert!(ok_resp.headers().get("x-agy-model").is_some());
+    assert!(ok_resp.headers().get("x-agy-session-id").is_some());
+    assert_eq!(
+        ok_resp
+            .headers()
+            .get("x-agy-session-reused")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "false"
+    );
+
+    // 2. Upstream textual 429 on non-streaming becomes real HTTP 429 + Retry-After + rate_limit_error
+    let rl_resp = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 64,
+            "stream": false,
+            "messages": [{"role": "user", "content": "TRIGGER_RATE_LIMIT"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rl_resp.status(), 429);
+    assert_eq!(
+        rl_resp
+            .headers()
+            .get("retry-after")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "45"
+    );
+    assert_eq!(
+        rl_resp
+            .headers()
+            .get("x-agy-rate-limited")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "true"
+    );
+    assert!(rl_resp.headers().get("x-agy-model").is_some());
+    let rl_body: Value = rl_resp.json().await.unwrap();
+    assert_eq!(rl_body["type"], "error");
+    assert_eq!(rl_body["error"]["type"], "rate_limit_error");
+
+    // 3. Upstream textual 429 on streaming emits Anthropic SSE `event: error` with rate_limit_error
+    let sse_resp = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 64,
+            "stream": true,
+            "messages": [{"role": "user", "content": "TRIGGER_RATE_LIMIT"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), 200);
+    assert!(sse_resp.headers().get("x-agy-model").is_some());
+    let sse_text = sse_resp.text().await.unwrap();
+    assert!(
+        sse_text.contains("event: error") && sse_text.contains("\"rate_limit_error\""),
+        "Expected SSE rate_limit_error event, got:\n{sse_text}"
+    );
+    assert!(
+        !sse_text.contains("content_block_delta"),
+        "Rate-limit text must not be emitted as normal assistant text_delta:\n{sse_text}"
+    );
+}

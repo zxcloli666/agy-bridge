@@ -99,7 +99,10 @@ pub fn build_router(engine: Arc<BridgeEngine>) -> Router {
         .expose_headers([
             HeaderName::from_static("request-id"),
             HeaderName::from_static("x-agy-session-id"),
+            HeaderName::from_static("x-agy-model"),
             HeaderName::from_static("x-agy-session-reused"),
+            HeaderName::from_static("x-agy-rate-limited"),
+            header::RETRY_AFTER,
         ]);
 
     Router::new()
@@ -214,6 +217,7 @@ async fn post_messages(
     if is_streaming {
         let turn = state.engine.start_message_turn(req).await?;
         let sid_hdr = turn.agy_session_id.clone();
+        let model_hdr = turn.agy_model_id().to_string();
         let reused_hdr = turn.session_reused;
         let sse = build_anthropic_sse_stream(turn, state.engine.clone());
 
@@ -230,14 +234,34 @@ async fn post_messages(
             resp.headers_mut()
                 .insert(HeaderName::from_static("x-agy-session-id"), v);
         }
+        if let Ok(v) = HeaderValue::from_str(&model_hdr) {
+            resp.headers_mut()
+                .insert(HeaderName::from_static("x-agy-model"), v);
+        }
         resp.headers_mut().insert(
             HeaderName::from_static("x-agy-session-reused"),
             HeaderValue::from_static(if reused_hdr { "true" } else { "false" }),
         );
         Ok(resp)
     } else {
-        let resp_body = state.engine.run_message_non_streaming(req).await?;
-        Ok((StatusCode::OK, Json(resp_body)).into_response())
+        let (resp_body, meta) = state
+            .engine
+            .run_message_non_streaming_with_meta(req)
+            .await?;
+        let mut resp = (StatusCode::OK, Json(resp_body)).into_response();
+        if let Ok(v) = HeaderValue::from_str(&meta.agy_session_id) {
+            resp.headers_mut()
+                .insert(HeaderName::from_static("x-agy-session-id"), v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&meta.agy_model_id) {
+            resp.headers_mut()
+                .insert(HeaderName::from_static("x-agy-model"), v);
+        }
+        resp.headers_mut().insert(
+            HeaderName::from_static("x-agy-session-reused"),
+            HeaderValue::from_static(if meta.session_reused { "true" } else { "false" }),
+        );
+        Ok(resp)
     }
 }
 

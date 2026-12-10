@@ -134,7 +134,18 @@ pub struct ActiveTurnStream {
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
+#[derive(Debug, Clone)]
+pub struct TurnResponseMeta {
+    pub agy_session_id: String,
+    pub agy_model_id: String,
+    pub session_reused: bool,
+}
+
 impl ActiveTurnStream {
+    pub fn agy_model_id(&self) -> &str {
+        &self.broker.model_used
+    }
+
     pub fn mark_finished(&mut self) {
         self.finished_normally = true;
     }
@@ -727,6 +738,9 @@ impl BridgeEngine {
                 None;
             let mut got_first_thought = false;
             let mut got_first_text = false;
+            let mut suppressed_rate_limit: Option<(String, u64)> = None;
+            let mut latest_context_used: u64 = 0;
+            let mut tool_rounds: u64 = 0;
 
             loop {
                 tokio::select! {
@@ -751,6 +765,7 @@ impl BridgeEngine {
                             for tc in &batch {
                                 engine.parked_turns.insert(tc.id.clone(), broker.clone());
                             }
+                            tool_rounds += 1;
                             broker.emit(TurnStreamItem::ToolCalls(batch)).await;
                             // Detach current HTTP consumer so the next POST /v1/messages with tool_result attaches cleanly
                             broker.detach_consumer().await;
@@ -765,6 +780,28 @@ impl BridgeEngine {
                         match maybe_ev {
                             Some(AcpSessionEvent::TextChunk(text)) => {
                                 if !text.is_empty() {
+                                    if let Some((ref mut err_buf, _)) = suppressed_rate_limit {
+                                        err_buf.push_str(&text);
+                                        continue;
+                                    }
+                                    if !got_first_text
+                                        && !got_first_thought
+                                        && broker.acc_tool_uses.lock().await.is_empty()
+                                    {
+                                        if let Some(retry_secs) =
+                                            detect_upstream_rate_limit_text(&text)
+                                        {
+                                            warn!(
+                                                session_id = %sid,
+                                                model = %broker.model_used,
+                                                retry_after_secs = retry_secs,
+                                                "Detected upstream rate-limit error text from agy"
+                                            );
+                                            suppressed_rate_limit = Some((text, retry_secs));
+                                            got_first_text = true;
+                                            continue;
+                                        }
+                                    }
                                     if !got_first_text {
                                         got_first_text = true;
                                         info!(session_id = %sid, "ACP first text chunk received");
@@ -789,7 +826,11 @@ impl BridgeEngine {
                             }) => {
                                 info!(session_id = %sid, tool = %name, status = %status, "ACP internal tool step");
                             }
-                            Some(AcpSessionEvent::UsageUpdate { .. }) => {}
+                            Some(AcpSessionEvent::UsageUpdate { used, .. }) => {
+                                if used > 0 {
+                                    latest_context_used = used;
+                                }
+                            }
                             None => {
                                 // Wait for prompt_fut to resolve
                                 if let Ok(res) = (&mut prompt_fut).await {
@@ -810,11 +851,32 @@ impl BridgeEngine {
                         while let Ok(ev) = acp_ev_rx.try_recv() {
                             match ev {
                                 AcpSessionEvent::TextChunk(text) if !text.is_empty() => {
+                                    if let Some((ref mut err_buf, _)) = suppressed_rate_limit {
+                                        err_buf.push_str(&text);
+                                        continue;
+                                    }
+                                    if !got_first_text
+                                        && !got_first_thought
+                                        && broker.acc_tool_uses.lock().await.is_empty()
+                                    {
+                                        if let Some(retry_secs) =
+                                            detect_upstream_rate_limit_text(&text)
+                                        {
+                                            suppressed_rate_limit = Some((text, retry_secs));
+                                            got_first_text = true;
+                                            continue;
+                                        }
+                                    }
+                                    got_first_text = true;
                                     broker.acc_text.lock().await.push_str(&text);
                                     broker.emit(TurnStreamItem::TextDelta(text)).await;
                                 }
                                 AcpSessionEvent::ThoughtChunk(thought) if !thought.is_empty() => {
+                                    got_first_thought = true;
                                     broker.emit(TurnStreamItem::ThinkingDelta(thought)).await;
+                                }
+                                AcpSessionEvent::UsageUpdate { used, .. } if used > 0 => {
+                                    latest_context_used = used;
                                 }
                                 _ => {}
                             }
@@ -830,24 +892,63 @@ impl BridgeEngine {
 
             match prompt_result {
                 Some(Ok(res)) => {
-                    let stop_reason = map_acp_stop_reason(&res.stop_reason);
-                    let usage = map_acp_usage(&res.usage);
-                    broker
-                        .emit(TurnStreamItem::Finished {
-                            stop_reason,
-                            stop_sequence: None,
-                            usage,
-                        })
-                        .await;
+                    if let Some((err_text, retry_secs)) = suppressed_rate_limit {
+                        broker
+                            .emit(TurnStreamItem::Error(
+                                ApiError::rate_limit_with_retry(err_text.trim(), retry_secs)
+                                    .with_agy_model(broker.model_used.clone()),
+                            ))
+                            .await;
+                    } else if !got_first_thought
+                        && broker.acc_tool_uses.lock().await.is_empty()
+                        && res.usage.input_tokens == 0
+                    {
+                        let full_text = broker.acc_text.lock().await.clone();
+                        if let Some(retry_secs) = detect_upstream_rate_limit_text(&full_text) {
+                            broker
+                                .emit(TurnStreamItem::Error(
+                                    ApiError::rate_limit_with_retry(full_text.trim(), retry_secs)
+                                        .with_agy_model(broker.model_used.clone()),
+                                ))
+                                .await;
+                        } else {
+                            let stop_reason = map_acp_stop_reason(&res.stop_reason);
+                            let usage =
+                                normalize_turn_usage(&res.usage, latest_context_used, tool_rounds);
+                            broker
+                                .emit(TurnStreamItem::Finished {
+                                    stop_reason,
+                                    stop_sequence: None,
+                                    usage,
+                                })
+                                .await;
+                        }
+                    } else {
+                        let stop_reason = map_acp_stop_reason(&res.stop_reason);
+                        let usage =
+                            normalize_turn_usage(&res.usage, latest_context_used, tool_rounds);
+                        broker
+                            .emit(TurnStreamItem::Finished {
+                                stop_reason,
+                                stop_sequence: None,
+                                usage,
+                            })
+                            .await;
+                    }
                 }
                 Some(Err(e)) => {
-                    broker.emit(TurnStreamItem::Error(map_acp_error(e))).await;
+                    broker
+                        .emit(TurnStreamItem::Error(
+                            map_acp_error(e).with_agy_model(broker.model_used.clone()),
+                        ))
+                        .await;
                 }
                 None => {
                     broker
-                        .emit(TurnStreamItem::Error(ApiError::internal(
-                            "ACP prompt stream ended unexpectedly",
-                        )))
+                        .emit(TurnStreamItem::Error(
+                            ApiError::internal("ACP prompt stream ended unexpectedly")
+                                .with_agy_model(broker.model_used.clone()),
+                        ))
                         .await;
                 }
             }
@@ -859,7 +960,21 @@ impl BridgeEngine {
         self: &Arc<Self>,
         req: MessagesRequest,
     ) -> Result<MessagesResponse, ApiError> {
+        let (resp, _) = self.run_message_non_streaming_with_meta(req).await?;
+        Ok(resp)
+    }
+
+    /// Same as `run_message_non_streaming`, also returning diagnostic bridge metadata for HTTP headers.
+    pub async fn run_message_non_streaming_with_meta(
+        self: &Arc<Self>,
+        req: MessagesRequest,
+    ) -> Result<(MessagesResponse, TurnResponseMeta), ApiError> {
         let mut stream = self.start_message_turn(req).await?;
+        let meta = TurnResponseMeta {
+            agy_session_id: stream.agy_session_id.clone(),
+            agy_model_id: stream.agy_model_id().to_string(),
+            session_reused: stream.session_reused,
+        };
         let mut thinking_buf = String::new();
         let mut text_buf = String::new();
         let mut tool_uses: Vec<IncomingToolCall> = Vec::new();
@@ -958,16 +1073,19 @@ impl BridgeEngine {
             .persist_completion(&content, final_stop_reason, &final_usage)
             .await;
 
-        Ok(MessagesResponse {
-            id: stream.message_id.clone(),
-            kind: "message".to_string(),
-            role: "assistant".to_string(),
-            content,
-            model: stream.requested_model.clone(),
-            stop_reason: Some(final_stop_reason),
-            stop_sequence: final_stop_seq,
-            usage: final_usage,
-        })
+        Ok((
+            MessagesResponse {
+                id: stream.message_id.clone(),
+                kind: "message".to_string(),
+                role: "assistant".to_string(),
+                content,
+                model: stream.requested_model.clone(),
+                stop_reason: Some(final_stop_reason),
+                stop_sequence: final_stop_seq,
+                usage: final_usage,
+            },
+            meta,
+        ))
     }
 
     async fn build_delta_prompt_blocks(
@@ -1885,6 +2003,72 @@ fn map_acp_stop_reason(reason: &str) -> StopReason {
     }
 }
 
+/// Normalizes `agy acp`'s cumulative multi-step `session/prompt` token usage into a
+/// single-step Anthropic context-window `Usage` so clients like Claude Desktop / Claude Code
+/// measure the real current context size instead of `N_tool_steps * context_size` (which
+/// otherwise triggers spurious auto-compaction after tool-heavy turns).
+fn normalize_turn_usage(raw: &AcpUsage, latest_context_used: u64, tool_rounds: u64) -> Usage {
+    let total_in = raw.input_tokens.saturating_add(raw.cached_read_tokens);
+    let steps = tool_rounds.saturating_add(1);
+
+    // Case 1: ACP reported the true live context window size via `usage_update`, and the
+    // final `session/prompt` usage is a multi-step cumulative sum larger than that window.
+    if latest_context_used > 0 && total_in > latest_context_used {
+        let scaled_cached = ((latest_context_used as u128) * (raw.cached_read_tokens as u128)
+            / (total_in as u128)) as u64;
+        let scaled_input = latest_context_used.saturating_sub(scaled_cached);
+        let scaled_write = if raw.cached_write_tokens > 0 {
+            Some(
+                ((latest_context_used as u128) * (raw.cached_write_tokens as u128)
+                    / (total_in as u128)) as u64,
+            )
+            .filter(|&v| v > 0)
+        } else {
+            None
+        };
+        let scaled_output = if steps > 1 && raw.output_tokens > 0 {
+            (raw.output_tokens / steps).max(1)
+        } else {
+            raw.output_tokens
+        };
+        return Usage {
+            input_tokens: scaled_input,
+            output_tokens: scaled_output,
+            cache_creation_input_tokens: scaled_write,
+            cache_read_input_tokens: if scaled_cached > 0 {
+                Some(scaled_cached)
+            } else {
+                None
+            },
+        };
+    }
+
+    // Case 2: Multiple MCP tool rounds occurred without a `usage_update` event; average
+    // per step so the reported context size does not inflate by `steps`x.
+    if steps > 1 && total_in > 0 {
+        let avg_input = raw.input_tokens / steps;
+        let avg_cached = raw.cached_read_tokens / steps;
+        let avg_write = raw.cached_write_tokens / steps;
+        let avg_output = if raw.output_tokens > 0 {
+            (raw.output_tokens / steps).max(1)
+        } else {
+            0
+        };
+        return Usage {
+            input_tokens: avg_input,
+            output_tokens: avg_output,
+            cache_creation_input_tokens: if avg_write > 0 { Some(avg_write) } else { None },
+            cache_read_input_tokens: if avg_cached > 0 {
+                Some(avg_cached)
+            } else {
+                None
+            },
+        };
+    }
+
+    map_acp_usage(raw)
+}
+
 fn map_acp_usage(u: &AcpUsage) -> Usage {
     Usage {
         input_tokens: u.input_tokens,
@@ -1902,6 +2086,80 @@ fn map_acp_usage(u: &AcpUsage) -> Usage {
     }
 }
 
+/// Detects upstream `agy` / Google transport rate-limit errors emitted as plain assistant text
+/// (e.g. `API error: transport error (ResourceExhausted, HTTP 429): ...`) while avoiding false
+/// positives on normal assistant explanations about HTTP 429.
+pub fn detect_upstream_rate_limit_text(text: &str) -> Option<u64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 600 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    let has_rate_signal = lower.contains("resource_exhausted")
+        || lower.contains("resourceexhausted")
+        || lower.contains("too many requests")
+        || lower.contains("quota exceeded")
+        || lower.contains("check quota")
+        || lower.contains("rate limit exceeded")
+        || lower.contains("rate_limit_error");
+
+    if !has_rate_signal {
+        return None;
+    }
+
+    let looks_like_transport_error = lower.starts_with("api error")
+        || lower.starts_with("error:")
+        || lower.starts_with("transport error")
+        || lower.starts_with("rate limit")
+        || lower.starts_with("quota")
+        || lower.starts_with("http 429")
+        || lower.starts_with("429 ")
+        || lower.starts_with("resource_exhausted")
+        || lower.contains("transport error (resourceexhausted")
+        || lower.contains("resource_exhausted (code 429)")
+        || lower.contains("code 429): resource has been exhausted");
+
+    if looks_like_transport_error {
+        Some(extract_retry_after_secs(&lower))
+    } else {
+        None
+    }
+}
+
+/// Extracts a retry-after hint in seconds from an upstream rate-limit error string,
+/// defaulting to 60s when not specified.
+pub fn extract_retry_after_secs(msg_lower: &str) -> u64 {
+    // Look for patterns like "retry after 30", "retry-after: 45", "retry in 15s", "reset in 2m"
+    for marker in [
+        "retry-after:",
+        "retry-after ",
+        "retry after ",
+        "retry in ",
+        "try again in ",
+        "reset in ",
+    ] {
+        if let Some(pos) = msg_lower.find(marker) {
+            let rest = msg_lower[pos + marker.len()..].trim_start();
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(val) = digits.parse::<u64>() {
+                if val > 0 {
+                    let after = rest[digits.len()..].trim_start();
+                    let secs = if after.starts_with('m') && !after.starts_with("ms") {
+                        val.saturating_mul(60)
+                    } else if after.starts_with('h') {
+                        val.saturating_mul(3600)
+                    } else {
+                        val
+                    };
+                    return secs.clamp(5, 3600);
+                }
+            }
+        }
+    }
+    60
+}
+
 fn map_acp_error(err: anyhow::Error) -> ApiError {
     let msg = err.to_string();
     let lower = msg.to_ascii_lowercase();
@@ -1912,8 +2170,14 @@ fn map_acp_error(err: anyhow::Error) -> ApiError {
         ApiError::authentication(format!(
             "Antigravity CLI is not authenticated. Run `agy` or `agy acp --login` (or set GEMINI_API_KEY). Detail: {msg}"
         ))
-    } else if lower.contains("rate limit") || lower.contains("quota") || lower.contains("429") {
-        ApiError::rate_limit(msg)
+    } else if lower.contains("rate limit")
+        || lower.contains("quota")
+        || lower.contains("429")
+        || lower.contains("resource_exhausted")
+        || lower.contains("resourceexhausted")
+    {
+        let retry_secs = extract_retry_after_secs(&lower);
+        ApiError::rate_limit_with_retry(msg, retry_secs)
     } else if lower.contains("timed out") || lower.contains("terminated") {
         ApiError::overloaded(msg)
     } else {
@@ -2252,5 +2516,59 @@ mod tests {
         let cleaned = sanitize_client_system_prompt(raw);
         assert_eq!(cleaned, "You are an assistant for performing a web search.");
         assert!(!cleaned.contains("x-anthropic-billing-header"));
+    }
+
+    #[test]
+    fn detects_upstream_rate_limit_text_without_false_positives() {
+        let err1 = "API error: transport error (ResourceExhausted, HTTP 429): Resource has been exhausted (e.g. check quota).";
+        assert_eq!(detect_upstream_rate_limit_text(err1), Some(60));
+
+        let err2 = "API error: RESOURCE_EXHAUSTED (code 429): retry after 45s.";
+        assert_eq!(detect_upstream_rate_limit_text(err2), Some(45));
+
+        let err3 = "Error: quota exceeded, try again in 2m";
+        assert_eq!(detect_upstream_rate_limit_text(err3), Some(120));
+
+        // Normal model explanation about HTTP 429 must NOT be flagged
+        let normal = "In REST APIs, HTTP 429 Too Many Requests means the client sent too many requests in a given time window. You should honor the Retry-After header.";
+        assert_eq!(detect_upstream_rate_limit_text(normal), None);
+    }
+
+    #[test]
+    fn normalizes_cumulative_multi_step_usage_to_actual_context_size() {
+        // Real case from Claude Desktop: 12 tool rounds summed to 625,687 input+cached,
+        // while `usage_update` reported the true context window of 91,000 tokens.
+        let raw = AcpUsage {
+            input_tokens: 89_622,
+            output_tokens: 14_439,
+            cached_read_tokens: 536_065,
+            cached_write_tokens: 0,
+            total_tokens: 640_126,
+            thought_tokens: 0,
+        };
+        let norm = normalize_turn_usage(&raw, 91_000, 12);
+        let ctx = norm.input_tokens + norm.cache_read_input_tokens.unwrap_or(0);
+        assert_eq!(ctx, 91_000);
+        // Cache hit ratio (~85.7%) is preserved
+        assert!(norm.cache_read_input_tokens.unwrap() > 75_000);
+        assert!(norm.output_tokens < 2_000);
+
+        // Fallback when `usage_update` wasn't sent: divide by (tool_rounds + 1)
+        let avg = normalize_turn_usage(&raw, 0, 12);
+        let avg_ctx = avg.input_tokens + avg.cache_read_input_tokens.unwrap_or(0);
+        assert!(avg_ctx < 60_000);
+
+        // Single-step turn without inflation passes through unchanged
+        let single = AcpUsage {
+            input_tokens: 3_548,
+            output_tokens: 500,
+            cached_read_tokens: 87_749,
+            cached_write_tokens: 0,
+            total_tokens: 91_797,
+            thought_tokens: 0,
+        };
+        let unchanged = normalize_turn_usage(&single, 95_000, 0);
+        assert_eq!(unchanged.input_tokens, 3_548);
+        assert_eq!(unchanged.cache_read_input_tokens, Some(87_749));
     }
 }

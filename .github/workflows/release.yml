@@ -145,22 +145,29 @@ jobs:
             echo "release_sha=${RELEASE_SHA}"
           } >> "$GITHUB_OUTPUT"
 
-  docker:
-    name: Build & Push Multi-Arch Docker Image
+  docker-build:
+    name: Build Docker Image
     needs: plan
     if: needs.plan.outputs.should_release == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux/amd64
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch: arm64
     steps:
       - name: Checkout release commit
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.plan.outputs.release_sha }}
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -172,10 +179,68 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute lowercase image name & tags
+      - name: Compute lowercase image name
         id: meta
         shell: bash
         run: |
+          REPO_LOWER="$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+          echo "image=${{ env.REGISTRY }}/${REPO_LOWER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push native image by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
+
+      - name: Export image digest
+        shell: bash
+        run: |
+          mkdir -p /tmp/digests
+          DIGEST="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+
+  docker-merge:
+    name: Merge Multi-Arch Docker Manifest
+    needs: [plan, docker-build]
+    if: needs.plan.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: docker-digest-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifest
+        working-directory: /tmp/digests
+        shell: bash
+        run: |
+          set -euo pipefail
           REPO_LOWER="$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
           IMAGE="${{ env.REGISTRY }}/${REPO_LOWER}"
           VERSION="${{ needs.plan.outputs.version }}"
@@ -183,24 +248,20 @@ jobs:
           MINOR="${{ needs.plan.outputs.minor }}"
           RELEASE_SHA="${{ needs.plan.outputs.release_sha }}"
           SHORT_SHA="${RELEASE_SHA::7}"
-          {
-            echo "tags<<EOF"
-            echo "${IMAGE}:latest"
-            echo "${IMAGE}:${VERSION}"
-            echo "${IMAGE}:${MAJOR}.${MINOR}"
-            echo "${IMAGE}:sha-${SHORT_SHA}"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
 
-      - name: Build and push multi-arch image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          SOURCES=()
+          for f in *; do
+            SOURCES+=("${IMAGE}@sha256:${f}")
+          done
+
+          docker buildx imagetools create \
+            -t "${IMAGE}:latest" \
+            -t "${IMAGE}:${VERSION}" \
+            -t "${IMAGE}:${MAJOR}.${MINOR}" \
+            -t "${IMAGE}:sha-${SHORT_SHA}" \
+            "${SOURCES[@]}"
+
+          docker buildx imagetools inspect "${IMAGE}:${VERSION}"
 
   release-binaries:
     name: Build Release Binaries
@@ -253,7 +314,7 @@ jobs:
 
   github-release:
     name: Publish GitHub Release
-    needs: [plan, release-binaries, docker]
+    needs: [plan, release-binaries]
     if: needs.plan.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -262,6 +323,7 @@ jobs:
       - name: Download release tarballs
         uses: actions/download-artifact@v4
         with:
+          pattern: agy-bridge-*
           path: release-assets
           merge-multiple: true
 
