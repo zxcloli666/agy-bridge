@@ -576,8 +576,13 @@ impl BridgeEngine {
                         .insert(sess.session_id.clone(), tok.clone());
                 }
 
+                let sys_prefix_bytes = inline_sys_prefix.as_ref().map_or(0, String::len);
                 let mut blocks = self
-                    .build_bootstrap_prompt_blocks(&req.messages, req.tool_choice.as_ref())
+                    .build_bootstrap_prompt_blocks(
+                        &req.messages,
+                        req.tool_choice.as_ref(),
+                        sys_prefix_bytes,
+                    )
                     .await?;
                 if let Some(sys_prefix) = inline_sys_prefix {
                     blocks.insert(0, AcpPromptBlock::Text { text: sys_prefix });
@@ -1127,108 +1132,76 @@ impl BridgeEngine {
         &self,
         messages: &[Message],
         tool_choice: Option<&ToolChoice>,
+        sys_prefix_bytes: usize,
     ) -> Result<Vec<AcpPromptBlock>, ApiError> {
-        // If there is only a single user message, send its blocks directly without any wrapper!
-        if messages.len() == 1 && messages[0].role == "user" {
-            let mut out = self
-                .convert_content_blocks(&messages[0].content.into_blocks())
-                .await?;
-            if let Some(hint) = tool_choice_hint(tool_choice) {
-                out.push(AcpPromptBlock::Text { text: hint });
-            }
-            return Ok(out);
+        // Split history from the trailing active turn using the exact same rules as delta reuse,
+        // so trailing `["user", "system"]` (Claude Desktop reminders) or assistant prefills are
+        // NEVER swallowed into `<conversation_history>` or misclassified!
+        let split_idx = find_delta_split_index(messages);
+        let history_msgs = &messages[..split_idx];
+        let current_msgs = &messages[split_idx..];
+
+        let current_blocks = self
+            .build_delta_prompt_blocks(current_msgs, tool_choice)
+            .await?;
+
+        if history_msgs.is_empty() {
+            return Ok(current_blocks);
         }
 
-        // Multi-turn history bootstrap (e.g. first time seeing an existing conversation or after branch)
-        let mut out = Vec::new();
-        let last_idx = messages.len() - 1;
-        let mut transcript = String::from("<conversation_history>\n");
+        let current_bytes: usize = current_blocks
+            .iter()
+            .map(|b| match b {
+                AcpPromptBlock::Text { text } => text.len(),
+                _ => 0,
+            })
+            .sum();
 
-        for (idx, msg) in messages.iter().enumerate() {
-            if idx == last_idx && msg.role == "user" {
-                break;
-            }
-            let role_tag = if msg.role == "assistant" {
-                "assistant"
-            } else {
-                "user"
-            };
-            transcript.push_str(&format!("<turn role=\"{role_tag}\">\n"));
-            for block in msg.content.into_blocks() {
+        // Keep total cold-start prompt safely under `agy acp`'s ~256 KiB single-prompt cap
+        // so `agy` never silently truncates the tail (`<truncated N bytes>`) and drops the
+        // recent context + user's current question.
+        let history_budget = MAX_BOOTSTRAP_PROMPT_BYTES
+            .saturating_sub(
+                sys_prefix_bytes
+                    .saturating_add(current_bytes)
+                    .saturating_add(4_096),
+            )
+            .max(16_000);
+
+        let (transcript, kept_indices, original_bytes, omitted_turns) =
+            build_budgeted_history_transcript(history_msgs, history_budget);
+
+        if omitted_turns > 0 || transcript.len() < original_bytes {
+            info!(
+                original_bytes,
+                final_bytes = transcript.len(),
+                history_budget,
+                total_history_turns = history_msgs.len(),
+                kept_turns = kept_indices.len(),
+                omitted_turns,
+                "Compacted cold-start bootstrap history to prevent upstream prompt truncation"
+            );
+        }
+
+        // Only attach media from turns that survived compaction
+        let mut attachments = Vec::new();
+        for idx in kept_indices {
+            for block in history_msgs[idx].content.into_blocks() {
                 match block {
-                    ContentBlock::Text { text, .. } => {
-                        transcript.push_str(&text);
-                        transcript.push('\n');
-                    }
-                    ContentBlock::ToolUse {
-                        id, name, input, ..
-                    } => {
-                        transcript.push_str(&format!("[Tool call {name} (id={id}): {}]\n", input));
-                    }
-                    ContentBlock::ToolResult {
-                        tool_use_id,
-                        content,
-                        is_error,
-                        ..
-                    } => {
-                        let err_tag = if is_error.unwrap_or(false) {
-                            " ERROR"
-                        } else {
-                            ""
-                        };
-                        let body = tool_result_to_text(content.as_ref());
-                        transcript.push_str(&format!(
-                            "[Tool result{err_tag} (id={tool_use_id}): {body}]\n"
-                        ));
-                    }
-                    ContentBlock::Image { .. } => {
-                        transcript.push_str("[Previously attached image]\n");
-                        if let Ok(mut img_blocks) = self.convert_content_blocks(&[block]).await {
-                            out.append(&mut img_blocks);
+                    ContentBlock::Image { .. } | ContentBlock::Document { .. } => {
+                        if let Ok(mut media_blocks) = self.convert_content_blocks(&[block]).await {
+                            attachments.append(&mut media_blocks);
                         }
                     }
-                    ContentBlock::Document { .. } => {
-                        if let Ok(mut doc_blocks) = self.convert_content_blocks(&[block]).await {
-                            out.append(&mut doc_blocks);
-                        }
-                    }
-                    ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {}
-                    ContentBlock::ServerToolUse { name, input, .. } => {
-                        transcript.push_str(&format!("[Server tool {name}: {input}]\n"));
-                    }
-                    ContentBlock::WebSearchToolResult { content, .. } => {
-                        transcript.push_str(&format!("[Web search result: {content}]\n"));
-                    }
-                    ContentBlock::Other => {}
+                    _ => {}
                 }
             }
-            transcript.push_str("</turn>\n");
-        }
-        transcript.push_str("</conversation_history>\n");
-
-        // Prepend transcript first
-        let mut final_blocks = vec![AcpPromptBlock::Text { text: transcript }];
-        final_blocks.extend(out);
-
-        // Append the final user message (or assistant prefill instruction)
-        let last = &messages[last_idx];
-        if last.role == "user" {
-            let last_converted = self
-                .convert_content_blocks(&last.content.into_blocks())
-                .await?;
-            final_blocks.extend(last_converted);
-        } else {
-            let prefill = blocks_to_plain_text(&last.content.into_blocks());
-            final_blocks.push(AcpPromptBlock::Text {
-                text: format!(
-                    "Continue the assistant's final turn directly after this prefix without repeating it:\n{prefill}"
-                ),
-            });
         }
 
-        if let Some(hint) = tool_choice_hint(tool_choice) {
-            final_blocks.push(AcpPromptBlock::Text { text: hint });
-        }
+        let mut final_blocks = Vec::with_capacity(1 + attachments.len() + current_blocks.len());
+        final_blocks.push(AcpPromptBlock::Text { text: transcript });
+        final_blocks.extend(attachments);
+        final_blocks.extend(current_blocks);
 
         Ok(final_blocks)
     }
@@ -1824,6 +1797,275 @@ fn tool_result_to_text(content: Option<&ToolResultContent>) -> String {
 }
 
 /// Find the index where the trailing new user turn (plus optional trailing assistant prefill) begins.
+/// Safe total byte ceiling for a single cold-start ACP `session/prompt` payload.
+/// `agy acp` truncates oversized prompts from the tail (`<truncated N bytes>` around ~256 KiB),
+/// which would otherwise cut off recent history and the user's current question.
+const MAX_BOOTSTRAP_PROMPT_BYTES: usize = 180_000;
+const RECENT_HISTORY_TURNS: usize = 12;
+
+fn utf8_floor_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut end = max_bytes.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+fn utf8_ceil_boundary(s: &str, start_bytes: usize) -> usize {
+    let mut start = start_bytes.min(s.len());
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    start
+}
+
+fn compact_head_tail(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    // Keep ~65% head and ~35% tail so both start and final lines/errors survive
+    let reserve = 48usize;
+    let usable = max_bytes.saturating_sub(reserve).max(64);
+    let head_target = (usable * 65) / 100;
+    let tail_target = usable.saturating_sub(head_target);
+
+    let head_end = utf8_floor_boundary(s, head_target);
+    let tail_start = utf8_ceil_boundary(s, s.len().saturating_sub(tail_target));
+    if tail_start <= head_end {
+        return s.to_string();
+    }
+    let omitted = tail_start - head_end;
+    format!(
+        "{}\n... [omitted {} bytes] ...\n{}",
+        &s[..head_end],
+        omitted,
+        &s[tail_start..]
+    )
+}
+
+fn render_history_turn(
+    msg: &Message,
+    tool_result_cap: Option<usize>,
+    tool_input_cap: Option<usize>,
+    text_cap: Option<usize>,
+) -> String {
+    let role_tag = match msg.role.as_str() {
+        "assistant" => "assistant",
+        "system" => "system",
+        _ => "user",
+    };
+    let mut out = format!("<turn role=\"{role_tag}\">\n");
+    for block in msg.content.into_blocks() {
+        match block {
+            ContentBlock::Text { text, .. } => {
+                let body = match text_cap {
+                    Some(cap) => compact_head_tail(&text, cap),
+                    None => text,
+                };
+                out.push_str(&body);
+                out.push('\n');
+            }
+            ContentBlock::ToolUse {
+                id, name, input, ..
+            } => {
+                let input_str = input.to_string();
+                let body = match tool_input_cap {
+                    Some(cap) => compact_head_tail(&input_str, cap),
+                    None => input_str,
+                };
+                out.push_str(&format!("[Tool call {name} (id={id}): {body}]\n"));
+            }
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+                ..
+            } => {
+                let err_tag = if is_error.unwrap_or(false) {
+                    " ERROR"
+                } else {
+                    ""
+                };
+                let raw = tool_result_to_text(content.as_ref());
+                let body = match tool_result_cap {
+                    Some(cap) => compact_head_tail(&raw, cap),
+                    None => raw,
+                };
+                out.push_str(&format!(
+                    "[Tool result{err_tag} (id={tool_use_id}): {body}]\n"
+                ));
+            }
+            ContentBlock::Image { .. } => {
+                out.push_str("[Previously attached image]\n");
+            }
+            ContentBlock::Document { .. } => {
+                out.push_str("[Previously attached document]\n");
+            }
+            ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {}
+            ContentBlock::ServerToolUse { name, input, .. } => {
+                let input_str = input.to_string();
+                let body = match tool_input_cap {
+                    Some(cap) => compact_head_tail(&input_str, cap),
+                    None => input_str,
+                };
+                out.push_str(&format!("[Server tool {name}: {body}]\n"));
+            }
+            ContentBlock::WebSearchToolResult { content, .. } => {
+                let raw = content.to_string();
+                let body = match tool_result_cap {
+                    Some(cap) => compact_head_tail(&raw, cap),
+                    None => raw,
+                };
+                out.push_str(&format!("[Web search result: {body}]\n"));
+            }
+            ContentBlock::Other => {}
+        }
+    }
+    out.push_str("</turn>\n");
+    out
+}
+
+/// Render `<conversation_history>` within `max_bytes`, preserving recent turns first so `agy acp`
+/// never truncates the tail of a cold-start bootstrap prompt.
+/// Returns `(transcript, kept_msg_indices, original_bytes, omitted_turns)`.
+fn build_budgeted_history_transcript(
+    history_msgs: &[Message],
+    max_bytes: usize,
+) -> (String, Vec<usize>, usize, usize) {
+    const WRAPPER_OPEN: &str = "<conversation_history>\n";
+    const WRAPPER_CLOSE: &str = "</conversation_history>\n";
+    let wrapper_overhead = WRAPPER_OPEN.len() + WRAPPER_CLOSE.len();
+
+    let raw_turns: Vec<String> = history_msgs
+        .iter()
+        .map(|m| render_history_turn(m, None, None, None))
+        .collect();
+    let original_bytes = wrapper_overhead + raw_turns.iter().map(String::len).sum::<usize>();
+
+    let assemble = |turns: &[String]| -> String {
+        let mut s =
+            String::with_capacity(wrapper_overhead + turns.iter().map(String::len).sum::<usize>());
+        s.push_str(WRAPPER_OPEN);
+        for t in turns {
+            s.push_str(t);
+        }
+        s.push_str(WRAPPER_CLOSE);
+        s
+    };
+
+    if original_bytes <= max_bytes {
+        return (
+            assemble(&raw_turns),
+            (0..history_msgs.len()).collect(),
+            original_bytes,
+            0,
+        );
+    }
+
+    let recent_start = history_msgs.len().saturating_sub(RECENT_HISTORY_TURNS);
+
+    // Pass 1: Compact oversized tool calls & tool results in older turns while keeping all prose intact
+    let pass1: Vec<String> = history_msgs
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            if idx < recent_start {
+                render_history_turn(m, Some(1_000), Some(800), None)
+            } else {
+                raw_turns[idx].clone()
+            }
+        })
+        .collect();
+    if wrapper_overhead + pass1.iter().map(String::len).sum::<usize>() <= max_bytes {
+        return (
+            assemble(&pass1),
+            (0..history_msgs.len()).collect(),
+            original_bytes,
+            0,
+        );
+    }
+
+    // Pass 2: Also compact giant tool outputs in recent turns and very long text in older turns
+    let pass2: Vec<String> = history_msgs
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            if idx < recent_start {
+                render_history_turn(m, Some(600), Some(500), Some(3_000))
+            } else {
+                render_history_turn(m, Some(4_000), Some(1_500), None)
+            }
+        })
+        .collect();
+    if wrapper_overhead + pass2.iter().map(String::len).sum::<usize>() <= max_bytes {
+        return (
+            assemble(&pass2),
+            (0..history_msgs.len()).collect(),
+            original_bytes,
+            0,
+        );
+    }
+
+    // Pass 3: Recency-preserving sliding window (keep Turn 0 initial goal + as many newest turns as fit)
+    let inner_budget = max_bytes.saturating_sub(wrapper_overhead + 160);
+    let mut kept_tail: Vec<(usize, String)> = Vec::new();
+    let mut used = 0usize;
+
+    // Reserve small slice for Turn 0 (initial goal) when there are > 2 turns
+    let turn0_text = if history_msgs.len() > 2 {
+        Some(compact_head_tail(&pass2[0], 2_000))
+    } else {
+        None
+    };
+    let turn0_cost = turn0_text.as_ref().map_or(0, String::len);
+    let tail_budget = inner_budget.saturating_sub(turn0_cost);
+    let stop_before = if turn0_text.is_some() { 1 } else { 0 };
+
+    for idx in (stop_before..history_msgs.len()).rev() {
+        let rendered = &pass2[idx];
+        if used + rendered.len() <= tail_budget {
+            used += rendered.len();
+            kept_tail.push((idx, rendered.clone()));
+        } else if kept_tail.is_empty() {
+            // Always preserve at least the single most recent history turn
+            let capped = compact_head_tail(rendered, tail_budget.max(4_000));
+            kept_tail.push((idx, capped));
+            break;
+        } else {
+            break;
+        }
+    }
+    kept_tail.reverse();
+
+    let mut kept_indices = Vec::with_capacity(kept_tail.len() + 1);
+    let mut s = String::with_capacity(max_bytes.min(original_bytes));
+    s.push_str(WRAPPER_OPEN);
+
+    let first_tail_idx = kept_tail.first().map_or(history_msgs.len(), |(i, _)| *i);
+    let mut omitted = first_tail_idx;
+
+    if let Some(t0) = turn0_text {
+        kept_indices.push(0);
+        s.push_str(&t0);
+        omitted = first_tail_idx.saturating_sub(1);
+    }
+
+    if omitted > 0 {
+        s.push_str(&format!(
+            "[... {omitted} earlier conversation turns omitted to fit upstream prompt size limit; {} most recent turns preserved below ...]\n",
+            kept_tail.len()
+        ));
+    }
+
+    for (idx, text) in kept_tail {
+        kept_indices.push(idx);
+        s.push_str(&text);
+    }
+    s.push_str(WRAPPER_CLOSE);
+
+    (s, kept_indices, original_bytes, omitted)
+}
+
 pub fn find_delta_split_index(messages: &[Message]) -> usize {
     if messages.is_empty() {
         return 0;
@@ -1863,7 +2105,8 @@ pub fn compute_system_hash(
     system_text: &str,
     output_config: Option<&crate::anthropic::types::OutputConfig>,
 ) -> String {
-    let cleaned = strip_system_reminders(system_text);
+    let sanitized = sanitize_client_system_prompt(system_text);
+    let cleaned = strip_system_reminders(&sanitized);
     let mut h = Sha256::new();
     h.update(b"sys:v2:");
     h.update(cleaned.trim().as_bytes());
@@ -2570,5 +2813,108 @@ mod tests {
         let unchanged = normalize_turn_usage(&single, 95_000, 0);
         assert_eq!(unchanged.input_tokens, 3_548);
         assert_eq!(unchanged.cache_read_input_tokens, Some(87_749));
+    }
+
+    #[test]
+    fn budgeted_bootstrap_history_compacts_huge_tool_results_and_preserves_recent_turns() {
+        // Simulate a 60-message coding session (>1 MB of old Read/Bash outputs + Cyrillic text)
+        let mut history = Vec::new();
+        history.push(Message {
+            role: "user".to_string(),
+            content: MessageContent::Text(
+                "Изначальная цель: рефакторинг rewrite-core-bump".to_string(),
+            ),
+        });
+        for i in 1..60 {
+            if i % 2 == 1 {
+                history.push(Message {
+                    role: "assistant".to_string(),
+                    content: MessageContent::Blocks(vec![ContentBlock::ToolUse {
+                        id: format!("toolu_{i}"),
+                        name: "Read".to_string(),
+                        input: serde_json::json!({"file_path": format!("src/file_{i}.rs")}),
+                        cache_control: None,
+                    }]),
+                });
+            } else {
+                // ~40 KB Cyrillic+ASCII tool result per even turn => ~1.2 MB total
+                let big_dump = format!(
+                    "Строка вывода #{i}: {}",
+                    "данные_файла_1234567890 ".repeat(1200)
+                );
+                history.push(Message {
+                    role: "user".to_string(),
+                    content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                        tool_use_id: format!("toolu_{}", i - 1),
+                        content: Some(crate::anthropic::types::ToolResultContent::Text(big_dump)),
+                        is_error: Some(false),
+                        cache_control: None,
+                    }]),
+                });
+            }
+        }
+        // Most recent assistant turn right before the user's new question
+        history.push(Message {
+            role: "assistant".to_string(),
+            content: MessageContent::Text(
+                "Последний ответ ассистента перед вопросом пользователя.".to_string(),
+            ),
+        });
+
+        let budget = 140_000;
+        let (transcript, kept, original_bytes, _omitted) =
+            build_budgeted_history_transcript(&history, budget);
+
+        assert!(original_bytes > 1_000_000, "test input should exceed 1 MB");
+        assert!(
+            transcript.len() <= budget,
+            "compacted transcript {} must fit within budget {budget}",
+            transcript.len()
+        );
+        assert!(
+            transcript.contains("rewrite-core-bump"),
+            "initial goal preserved"
+        );
+        assert!(
+            transcript.contains("Последний ответ ассистента перед вопросом пользователя."),
+            "most recent turn must never be truncated away"
+        );
+        assert!(kept.contains(&(history.len() - 1)));
+    }
+
+    #[test]
+    fn find_delta_split_index_keeps_user_and_trailing_system_together() {
+        // Exact pattern from Claude Desktop side-question: [..., assistant, user, system]
+        let msgs = vec![
+            Message {
+                role: "user".to_string(),
+                content: MessageContent::Text("first".to_string()),
+            },
+            Message {
+                role: "assistant".to_string(),
+                content: MessageContent::Text("reply".to_string()),
+            },
+            Message {
+                role: "user".to_string(),
+                content: MessageContent::Text("а нафига ты читаешь свои же соо?".to_string()),
+            },
+            Message {
+                role: "system".to_string(),
+                content: MessageContent::Text(
+                    "<system-reminder>dynamic</system-reminder>".to_string(),
+                ),
+            },
+        ];
+        assert_eq!(find_delta_split_index(&msgs), 2);
+    }
+
+    #[test]
+    fn system_hash_ignores_volatile_billing_header_and_cron_workload() {
+        let interactive = "x-anthropic-billing-header: cc_version=2.1.341.66b; cc_entrypoint=claude-desktop-3p;\n\nYou are Claude Code.";
+        let cron = "x-anthropic-billing-header: cc_version=2.1.341.66b; cc_entrypoint=claude-desktop-3p; cc_workload=cron;\n\nYou are Claude Code.";
+        assert_eq!(
+            compute_system_hash(interactive, None),
+            compute_system_hash(cron, None)
+        );
     }
 }

@@ -196,7 +196,11 @@ async fn post_messages(
     })?;
 
     let is_streaming = req.stream.unwrap_or(false);
-    let roles: Vec<&str> = req.messages.iter().map(|m| m.role.as_str()).collect();
+    let tail_start = req.messages.len().saturating_sub(4);
+    let tail_roles: Vec<&str> = req.messages[tail_start..]
+        .iter()
+        .map(|m| m.role.as_str())
+        .collect();
     let sys_bytes = req
         .system
         .as_ref()
@@ -206,7 +210,7 @@ async fn post_messages(
         model = %req.model,
         stream = is_streaming,
         messages = req.messages.len(),
-        roles = ?roles,
+        tail_roles = ?tail_roles,
         sys_bytes = sys_bytes,
         tools = req.tools.as_ref().map(|t| t.len()).unwrap_or(0),
         thinking = ?req.thinking,
