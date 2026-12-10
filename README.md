@@ -1,88 +1,121 @@
+<div align="center">
+
 # agy-bridge
 
-Anthropic Claude API–compatible HTTP server written in **100% Rust** that proxies requests to the **Google Antigravity CLI (`agy`)** via its native Agent Client Protocol (`agy acp`), designed as a reliable, token-efficient daily driver for Claude Desktop, Claude Code, Anthropic SDKs, and custom clients.
+**Keep Claude Desktop & Claude Code. Run them on Google Antigravity (`agy`).**
 
-## Key Features
+*Anthropic banned your account again? Don't give up Claude Desktop or Claude Code — point them at a local Rust bridge backed by your own Google Antigravity CLI.*
 
-- **Zero-Drop Reliability & Crash Recovery**: Supervises a warm `agy acp` subprocess over multiplexed JSON-RPC stdio, sends periodic SSE `ping` keepalives, immediately cancels turns (`session/cancel`) if an HTTP client disconnects, and auto-restarts + transparently resumes persisted sessions (`session/resume`) on crashes or restarts.
-- **Massive Token & Latency Savings**:
-  - Tracks canonical conversation prefix hashes in **SQLite** (ignoring volatile `cache_control` markers and trailing assistant whitespace).
-  - On follow-up turns, sends **only the new delta message** to the warm ACP session instead of re-sending full conversation history — achieving **75–95%+ KV-cache hits** (`cache_read_input_tokens`) and sub-second TTFT.
-  - Launches `agy acp --include-default-customizations=false` in an isolated empty workspace so built-in skills/rules/repo files don't inflate token counts.
-  - Pure API mode by default (`AGY_BRIDGE_ALLOW_BUILTIN_TOOLS=false`) auto-denies built-in host filesystem/shell/browser tool calls.
-- **Full Anthropic Claude API Coverage**:
-  - `POST /v1/messages` (streaming SSE + non-streaming JSON)
-  - `POST /v1/messages/count_tokens`
-  - `GET /v1/models` & `GET /v1/models/{model_id}`
-  - `POST/GET/DELETE /v1/messages/batches`, `GET /v1/messages/batches/{id}/results`, `POST /v1/messages/batches/{id}/cancel`
-  - `POST /v1/complete` (legacy completions)
-  - `GET /health`, `GET /ready`, `GET /v1/bridge/stats`, `GET/DELETE /v1/bridge/sessions`
-- **All Anthropic Features Supported**:
-  - **Multimodal Vision**: Base64 and remote URL `image` blocks (`png`, `jpeg`, `webp`, `gif`) passed natively via ACP.
-  - **Documents**: PDF (`application/pdf` base64/URL), plain text, and nested content `document` blocks passed via ACP embedded resources.
-  - **Extended Thinking**: `thinking: { type: "enabled", budget_tokens }` / `adaptive` and `output_config.effort` mapped to ACP `thought_level` and streamed as `thinking_delta` + `signature_delta`.
-  - **Native Tool Use (`tool_use` / `tool_result`) & Web Search**: Embeds a loopback Streamable HTTP MCP server (`/_internal/mcp/{token}`) directly inside `agy-bridge`. When `agy` calls a client tool, `agy-bridge` suspends the MCP call, returns an Anthropic `tool_use` block (`stop_reason: "tool_use"`), and seamlessly resumes the exact in-flight turn when the client posts back `tool_result` (supporting parallel tool calls and images in `tool_result`). Anthropic server-side web tools (`web_search_20250305` / `web_fetch_*`) are routed directly to `agy`'s built-in read-only `search_web` / `read_url_content` tools.
-  - **Real-time `stop_sequences` & `max_tokens`**: UTF-8–safe streaming stop-sequence filter and output token enforcement.
+[![CI](https://github.com/zxcloli666/agy-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/zxcloli666/agy-bridge/actions/workflows/ci.yml)
+[![Build & Release](https://github.com/zxcloli666/agy-bridge/actions/workflows/release.yml/badge.svg)](https://github.com/zxcloli666/agy-bridge/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/written%20in-100%25%20Rust-orange.svg)](Cargo.toml)
+[![Docker](https://img.shields.io/badge/docker-ghcr.io-2496ED.svg)](https://github.com/zxcloli666/agy-bridge/pkgs/container/agy-bridge)
 
-## Architecture
+[Why this exists](#why-this-exists) · [Quick Start (60s)](#quick-start-in-60-seconds) · [Claude Desktop](#use-with-claude-desktop) · [Claude Code](#use-with-claude-code) · [Model Routing](#custom-model-routing) · [FAQ](#faq) · [Technical Docs](TECHNICAL.md)
+
+</div>
+
+---
+
+## Why this exists
+
+If you've ever been hit with an **Anthropic account ban**, you know the cycle:
+
+1. You wake up to *"Your account has been disabled."*
+2. You spin up a fresh account, add a new card, pay again — **banned again** a few days later.
+3. You try switching to a plain web chat or another editor, and immediately realize you can't live without **Claude Desktop** and **Claude Code** — the diff view, rewind, compact, subagents, Bash/Read/Edit tools, MCP, and extended thinking.
+
+Meanwhile, **Google Antigravity (`agy`)** gives you rock-solid access to **Gemini 4** (`Neon`, `Carbon`, `Hydrogen`, `Orchestrator`) and **Claude** models without random account bans, with generous context and local CLI authentication.
+
+**`agy-bridge` connects the two in 60 seconds.**
 
 ```text
-Claude Desktop / Claude Code / Anthropic SDK
-          │  HTTP/SSE (Anthropic Messages API)
-          ▼
-┌──────────────────────────────────────────────────────────┐
-│                     agy-bridge (Rust)                    │
-│  ┌──────────────┐  ┌─────────────────┐  ┌─────────────┐  │
-│  │ Axum Router  │─▶│  BridgeEngine   │─▶│ SQLite Store│  │
-│  │ SSE / Auth   │  │ Prefix Matcher  │  │ History/DB  │  │
-│  └──────────────┘  └────────┬────────┘  └─────────────┘  │
-│                             │                            │
-│  ┌──────────────────────┐   │   ┌─────────────────────┐  │
-│  │ Internal Loopback    │◀──┼──▶│   AcpSupervisor     │  │
-│  │ HTTP MCP Server      │   │   │ Crash Auto-Recovery │  │
-│  │ (tool_use suspender) │   │   │ Permission Gate     │  │
-│  └──────────▲───────────┘   │   └──────────┬──────────┘  │
-└─────────────┼───────────────┼──────────────┼─────────────┘
-              │ HTTP MCP      │ JSON-RPC stdio
-              └───────────────┴──────────────▼
-                        agy acp --stdio
+  Claude Desktop / Claude Code / Any Anthropic Client
+                         │
+                         ▼  http://127.0.0.1:8080/v1/messages
+               ┌───────────────────┐
+               │    agy-bridge     │  100% local · single Rust binary
+               └─────────┬─────────┘
+                         │  native persistent session (not one-shot CLI!)
+                         ▼
+               Google Antigravity (agy)
 ```
 
-## Quick Start (Native)
+No shady third-party API resellers. No data passing through random servers. Just your own machine, your own Google Antigravity login, and the Claude apps you already love.
 
-### Prerequisites
+---
 
-1. Install [Antigravity CLI (`agy`)](https://antigravity.google/docs/getting-started):
-   ```bash
-   curl -fsSL https://antigravity.google/cli/install.sh | bash
-   agy   # sign in once interactively
-   ```
-2. Build and run `agy-bridge`:
-   ```bash
-   cargo build --release
-   ./target/release/agy-bridge
-   ```
+## What actually works
 
-The server listens on `http://127.0.0.1:8080` by default.
+Most quick-and-dirty Claude API proxies break the moment you open a real coding session. `agy-bridge` is built as a **daily driver**:
 
-## Quick Start (Docker)
+| Feature | Status | Why it matters |
+| --- | --- | --- |
+| **Claude Desktop & Claude Code** | Supported | Works as a native custom Anthropic API / Third-Party Provider |
+| **Native Tool Use & MCP** | Supported | `Bash`, `Read`, `Edit`, `Write`, `ToolSearch`, subagents, and parallel tool calls |
+| **Live Web Search & Fetch** | Supported | `WebSearch` & `WebFetch` run directly via Antigravity's built-in search |
+| **Extended Thinking & Effort** | Supported | Streams live thinking blocks and respects Claude Desktop's `Low / Medium / High / Max` effort |
+| **Images & PDFs** | Supported | Drop screenshots, diagrams, and PDF documents straight into chat |
+| **Rewind & Compact** | Supported | Rewinding a conversation or compacting history works without hanging |
+| **Prompt Caching (80–95%+ hits)** | Supported | Sends only your new message on follow-up turns instead of re-sending the entire chat |
+| **Zero History Clutter** | Supported | Keeps bridge sessions isolated so your personal `agy /resume` stays clean |
+| **Zero Cloud Middlemen** | Supported | 100% local Rust binary — low RAM, sub-second overhead, auto-recovers on crash |
+
+> Looking for architecture details, ACP protocol internals, SQLite session caching, API endpoints, or tests? Read **[TECHNICAL.md](TECHNICAL.md)**.
+
+---
+
+## Quick Start in 60 Seconds
+
+### 1. Install & sign in to Google Antigravity CLI (`agy`)
 
 ```bash
-# Pull prebuilt multi-arch image from GHCR (or build locally)
-docker compose up -d --build
+curl -fsSL https://antigravity.google/cli/install.sh | bash
+agy   # sign in with your Google account once
 ```
 
-If you haven't signed in inside the mounted `~/.gemini` volume yet:
+### 2. Run `agy-bridge`
+
+**Option A — Native binary (macOS / Linux, fastest):**
 
 ```bash
-docker compose exec -it agy-bridge agy acp --login
+git clone https://github.com/zxcloli666/agy-bridge.git
+cd agy-bridge
+cargo build --release
+./target/release/agy-bridge
 ```
 
-Or pass `GEMINI_API_KEY` (with `{"modelProvider": "gemini"}` in `~/.gemini/antigravity-cli/settings.json`).
+**Option B — Docker (multi-arch `amd64` / `arm64`):**
 
-## Connecting Clients
+```bash
+git clone https://github.com/zxcloli666/agy-bridge.git
+cd agy-bridge
+docker compose up -d
+```
 
-### Claude Code
+That's it. Your local Anthropic-compatible API is now live at **`http://127.0.0.1:8080`**.
+
+---
+
+## Use with Claude Desktop
+
+Run **Claude Desktop** with Gemini 4 & Antigravity models — no Anthropic API key required:
+
+1. Open **Claude Desktop** → **Settings** → **Third-Party Inference / Custom API Provider** (or Gateway settings).
+2. Set **Base URL** to:
+   ```text
+   http://127.0.0.1:8080
+   ```
+   *(If your client expects a `/v1` suffix, use `http://127.0.0.1:8080/v1`.)*
+3. Set **API Key** to any non-empty string (e.g. `local-agy-bridge`), unless you configured `AGY_BRIDGE_API_KEY` in `.env`.
+4. Pick your model from the dropdown — `Fable 5.2`, `Opus 5.5`, `Sonnet 5.5`, `Haiku 5.5`, `Gemini 4 Neon / Carbon / Hydrogen`, or `Antigravity Orchestrator`.
+
+---
+
+## Use with Claude Code
+
+Use **Claude Code without an Anthropic account** in any terminal:
 
 ```bash
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
@@ -90,70 +123,78 @@ export ANTHROPIC_API_KEY=local-agy-bridge
 claude
 ```
 
-### Anthropic SDK (TypeScript / Python / curl)
+Add those two `export` lines to `~/.zshrc` or `~/.bashrc` to make it permanent.
 
-```bash
-curl -s http://127.0.0.1:8080/v1/messages \
-  -H "content-type: application/json" \
-  -H "x-api-key: local-agy-bridge" \
-  -H "anthropic-version: 2023-06-01" \
-  -d '{
-    "model": "claude-sonnet-4-6",
-    "max_tokens": 1024,
-    "stream": true,
-    "messages": [{"role": "user", "content": "Hello!"}]
-  }'
+Works identically with **Anthropic TypeScript / Python SDKs**, **Cursor**, **Cline**, **Roo Code**, or any tool that accepts `ANTHROPIC_BASE_URL`.
+
+---
+
+## Custom Model Routing
+
+Want Claude Desktop's **Fable / Opus / Sonnet / Haiku** slots to route straight to your favorite **Gemini 4** models while keeping **Antigravity Orchestrator** as its own option?
+
+Copy `.env.example` to `.env` — `agy-bridge` loads `.env` automatically on startup:
+
+```env
+# Carbon -> Fable, Neon -> Opus, Hydrogen -> Sonnet, Hydrogen Low -> Haiku
+# (Antigravity Orchestrator stays available as its own separate model)
+AGY_BRIDGE_MODEL_MAP={"fable":"gemini-4-carbon","opus":"gemini-4-neon","sonnet":"gemini-4-hydrogen","haiku":"gemini-4-hydrogen-low"}
+AGY_BRIDGE_DEFAULT_MODEL=gemini-4-hydrogen-medium
 ```
 
-### Claude Desktop / Third-Party Anthropic Clients
+| Model selected in Claude UI | Actual backend model | Effort behavior |
+| --- | --- | --- |
+| **Fable 5.2** | `gemini-4-carbon` | Follows your Effort / Thinking slider |
+| **Opus 5.5** | `gemini-4-neon` | Follows your Effort / Thinking slider |
+| **Sonnet 5.5** | `gemini-4-hydrogen` | Follows your Effort / Thinking slider |
+| **Haiku 5.5** | `gemini-4-hydrogen-low` | Always pinned to `low` for fast background tasks |
+| **Antigravity Orchestrator** | `gemini-pro-orchestrator-neon` | Dedicated orchestrator model |
 
-Point the custom Anthropic API Base URL to `http://127.0.0.1:8080` (or `http://127.0.0.1:8080/v1` depending on whether the client appends `/v1/messages` or `/messages`), and set any API key (or match `AGY_BRIDGE_API_KEY` if configured).
+Need all raw model variants and legacy Claude aliases in the picker? Set `AGY_BRIDGE_ALL_MODELS=true` in `.env`. See [`.env.example`](.env.example) for every option.
 
-## Model Mapping
+---
 
-By default (`AGY_BRIDGE_ALL_MODELS=false`), `GET /v1/models` returns a clean, compact list of only the latest models — no legacy Claude versions and no `-low/-medium/-high/-xhigh` spam:
+## FAQ
 
-- **Claude (latest)**: `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`
-- **Google / Antigravity**: `claude-gemini-4-neon`, `claude-gemini-4-carbon`, `claude-gemini-4-hydrogen`, `claude-agy-orchestrator` (prefixed with `claude-` so Claude Desktop's picker displays them cleanly)
+<details>
+<summary><strong>Does this require an Anthropic account or Anthropic API key?</strong></summary>
 
-Set `AGY_BRIDGE_ALL_MODELS=true` to expose every raw `agy` variant and legacy Claude alias in `GET /v1/models`. Legacy aliases and exact `agy` slugs are always accepted on `POST /v1/messages` regardless of this setting.
+No. Every request is fulfilled locally through your authenticated Google Antigravity CLI (`agy`). Claude Desktop and Claude Code just talk to `http://127.0.0.1:8080` using the standard Anthropic Messages API format.
 
-| Requested Model | Default `agy` Target |
-| --- | --- |
-| `claude-fable-*` | `claude-opus-5-5-high` (or native `claude-fable-*` when available) |
-| `claude-opus-*` | `claude-opus-5-5-high` (or `-medium`/`-low` via `thinking`/`effort`) |
-| `claude-sonnet-*` | `claude-sonnet-5-5-medium` (or `-high` when `thinking` enabled) |
-| `claude-haiku-*` | `gemini-4-carbon-low` (fast & low token cost) |
-| `claude-agy-orchestrator` | `gemini-pro-orchestrator-neon` (kept as its own separate model) |
-| `gemini-4-neon` / `carbon` / `hydrogen` | Best matching effort variant (controlled by `thinking` / `effort`) |
+</details>
 
-Override any model or tier (`fable`, `opus`, `sonnet`, `haiku`) via `AGY_BRIDGE_MODEL_MAP` in `.env` (auto-loaded on startup) or environment variables. Base family targets follow the client's `thinking`/`effort` level, while targets with an explicit suffix (e.g. `-low`) remain pinned:
+<details>
+<summary><strong>Why is it so much cheaper on tokens than basic CLI wrappers?</strong></summary>
 
-```bash
-# Example: Carbon -> Fable, Neon -> Opus, Hydrogen -> Sonnet, Hydrogen Low -> Haiku
-# (Orchestrator remains available separately as `claude-agy-orchestrator`)
-AGY_BRIDGE_MODEL_MAP='{"fable":"gemini-4-carbon","opus":"gemini-4-neon","sonnet":"gemini-4-hydrogen","haiku":"gemini-4-hydrogen-low"}'
-```
+Basic wrappers spawn a fresh CLI process on every message and re-send your entire conversation history every single turn. `agy-bridge` keeps warm persistent sessions and tracks conversation history locally, sending **only the new message** on follow-up turns — giving you 80–95%+ prompt cache hits and fast responses.
 
-## Configuration
+</details>
 
-See [`.env.example`](.env.example) for all environment variables (`AGY_BRIDGE_HOST`, `AGY_BRIDGE_PORT`, `AGY_BRIDGE_API_KEY`, `AGY_BRIDGE_DATA_DIR`, `AGY_BRIDGE_MODEL_MAP`, `AGY_BRIDGE_ALLOW_BUILTIN_TOOLS`, `AGY_BRIDGE_SESSION_IDLE_SECS`, `AGY_BRIDGE_SSE_PING_SECS`, etc.).
+<details>
+<summary><strong>Can I use Gemini 4 models inside Claude Code and Claude Desktop?</strong></summary>
 
-## Testing
+Yes. Gemini 4 (`Neon`, `Carbon`, `Hydrogen`) and `Antigravity Orchestrator` appear right in the model picker, and you can also map Claude's Fable / Opus / Sonnet / Haiku tiers to any Gemini 4 model via `AGY_BRIDGE_MODEL_MAP` in `.env`.
 
-```bash
-# Format & lint
-cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
+</details>
 
-# Unit + mock-ACP integration tests (fast, no credentials needed)
-cargo build --example mock_acp
-cargo test -- --nocapture
+<details>
+<summary><strong>Will this clutter my personal <code>agy /resume</code> sessions?</strong></summary>
 
-# Live end-to-end test against real authenticated `agy` CLI
-cargo test --test live_agy -- --ignored --nocapture
-```
+No. By default `agy-bridge` uses an isolated app data directory (`AGY_BRIDGE_APP_DATA_DIR=agy-bridge`), so your bridge traffic stays completely separate from your personal `agy` terminal sessions.
 
-## License
+</details>
 
-MIT — see [LICENSE](LICENSE).
+<details>
+<summary><strong>Is my code or chat sent to any third-party proxy server?</strong></summary>
+
+Never. `agy-bridge` runs 100% locally on `127.0.0.1` and talks directly to the `agy` binary on your machine.
+
+</details>
+
+---
+
+## Documentation & License
+
+- **Architecture, API endpoints, MCP tool bridge & benchmarks**: [TECHNICAL.md](TECHNICAL.md)
+- **Configuration reference**: [.env.example](.env.example)
+- **License**: [MIT](LICENSE)
