@@ -12,6 +12,8 @@
 [![Rust](https://img.shields.io/badge/written%20in-100%25%20Rust-orange.svg)](Cargo.toml)
 [![Docker](https://img.shields.io/badge/docker-ghcr.io-2496ED.svg)](https://github.com/zxcloli666/agy-bridge/pkgs/container/agy-bridge)
 
+**English** · [**Русский**](README.ru.md)
+
 [Why this exists](#why-this-exists) · [Quick Start (60s)](#quick-start-in-60-seconds) · [Claude Desktop](#use-with-claude-desktop-no-anthropic-account-needed) · [Claude Code](#use-with-claude-code) · [Model Routing](#custom-model-routing) · [FAQ](#faq) · [Technical Docs](TECHNICAL.md)
 
 </div>
