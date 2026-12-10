@@ -65,12 +65,15 @@ async fn main() -> anyhow::Result<()> {
     let app = build_router(engine.clone());
 
     info!(
+        version = env!("CARGO_PKG_VERSION"),
         addr = %actual_addr,
         auth_enabled = config.api_key.is_some(),
         allow_builtin_tools = config.allow_builtin_tools,
         default_model = %config.default_model,
         "agy-bridge Anthropic Claude API server listening"
     );
+
+    agy_bridge::updater::spawn_update_check(config.check_updates);
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())

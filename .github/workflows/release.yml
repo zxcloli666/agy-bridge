@@ -5,21 +5,159 @@ on:
     branches: [main]
     tags: ["v*.*.*"]
   workflow_dispatch:
+    inputs:
+      bump:
+        description: "Semver bump to release (computed from latest v*.*.* tag, starting at 0.0.0)"
+        required: true
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  plan:
+    name: Plan & Tag Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      should_release: ${{ steps.release.outputs.should_release }}
+      version: ${{ steps.release.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
+      major: ${{ steps.release.outputs.major }}
+      minor: ${{ steps.release.outputs.minor }}
+      release_sha: ${{ steps.release.outputs.release_sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect release trigger & bump version
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BUMP=""
+          TAG=""
+          VERSION=""
+          CREATE_TAG="false"
+
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            BUMP="${{ inputs.bump }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            VERSION="${TAG#v}"
+          else
+            MSG="$(git log -1 --pretty=%B)"
+            # Avoid infinite loops on automated release commits
+            if grep -qE '^chore\(release\):|\[skip ci\]' <<< "$MSG"; then
+              echo "Skipping automated release commit."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            if [[ "$MSG" =~ ![Rr][Ee][Ll][Ee][Aa][Ss][Ee]:[[:space:]]*([Pp][Aa][Tt][Cc][Hh]|[Mm][Ii][Nn][Oo][Rr]|[Mm][Aa][Jj][Oo][Rr]) ]]; then
+              BUMP="$(echo "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')"
+            else
+              echo "No '!release: patch|minor|major' directive in commit message; skipping release."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          if [[ -n "$BUMP" ]]; then
+            LATEST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
+            if [[ -z "$LATEST_TAG" ]]; then
+              BASE="0.0.0"
+            else
+              BASE="${LATEST_TAG#v}"
+            fi
+
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$BASE"
+            case "$BUMP" in
+              major)
+                MAJOR=$((MAJOR + 1))
+                MINOR=0
+                PATCH=0
+                ;;
+              minor)
+                MINOR=$((MINOR + 1))
+                PATCH=0
+                ;;
+              patch)
+                PATCH=$((PATCH + 1))
+                ;;
+              *)
+                echo "Unsupported bump type: $BUMP" >&2
+                exit 1
+                ;;
+            esac
+
+            VERSION="${MAJOR}.${MINOR}.${PATCH}"
+            TAG="v${VERSION}"
+            CREATE_TAG="true"
+            echo "Computed release bump: ${BASE} --(${BUMP})--> ${VERSION} (${TAG})"
+          else
+            IFS='.' read -r MAJOR MINOR PATCH <<< "${VERSION%%-*}"
+            echo "Using pushed tag: ${TAG} (version ${VERSION})"
+          fi
+
+          if [[ "$CREATE_TAG" == "true" ]]; then
+            awk -v ver="$VERSION" '
+              /^\[package\]/ { in_pkg=1 }
+              in_pkg && /^version = "/ { print "version = \"" ver "\""; in_pkg=0; next }
+              { print }
+            ' Cargo.toml > Cargo.toml.tmp && mv Cargo.toml.tmp Cargo.toml
+
+            awk -v ver="$VERSION" '
+              /^name = "agy-bridge"$/ { in_pkg=1; print; next }
+              in_pkg && /^version = "/ { print "version = \"" ver "\""; in_pkg=0; next }
+              { print }
+            ' Cargo.lock > Cargo.lock.tmp && mv Cargo.lock.tmp Cargo.lock
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+            if ! git diff --quiet Cargo.toml Cargo.lock; then
+              git add Cargo.toml Cargo.lock
+              git commit -m "chore(release): ${TAG} [skip ci]"
+              git push origin HEAD:main
+            fi
+
+            git tag -a "${TAG}" -m "Release ${TAG}"
+            git push origin "${TAG}"
+          fi
+
+          RELEASE_SHA="$(git rev-parse HEAD)"
+          {
+            echo "should_release=true"
+            echo "version=${VERSION}"
+            echo "tag=${TAG}"
+            echo "major=${MAJOR}"
+            echo "minor=${MINOR}"
+            echo "release_sha=${RELEASE_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
   docker:
     name: Build & Push Multi-Arch Docker Image
+    needs: plan
+    if: needs.plan.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
-      - name: Checkout repository
+      - name: Checkout release commit
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.release_sha }}
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -34,16 +172,25 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract Docker metadata
+      - name: Compute lowercase image name & tags
         id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=sha,prefix=sha-
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+        shell: bash
+        run: |
+          REPO_LOWER="$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE="${{ env.REGISTRY }}/${REPO_LOWER}"
+          VERSION="${{ needs.plan.outputs.version }}"
+          MAJOR="${{ needs.plan.outputs.major }}"
+          MINOR="${{ needs.plan.outputs.minor }}"
+          RELEASE_SHA="${{ needs.plan.outputs.release_sha }}"
+          SHORT_SHA="${RELEASE_SHA::7}"
+          {
+            echo "tags<<EOF"
+            echo "${IMAGE}:latest"
+            echo "${IMAGE}:${VERSION}"
+            echo "${IMAGE}:${MAJOR}.${MINOR}"
+            echo "${IMAGE}:sha-${SHORT_SHA}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build and push multi-arch image
         uses: docker/build-push-action@v6
@@ -52,16 +199,14 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
   release-binaries:
     name: Build Release Binary (${{ matrix.target }})
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: plan
+    if: needs.plan.outputs.should_release == 'true'
     runs-on: ${{ matrix.os }}
-    permissions:
-      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -76,8 +221,10 @@ jobs:
             target: x86_64-apple-darwin
             artifact: agy-bridge-macos-x86_64
     steps:
-      - name: Checkout repository
+      - name: Checkout release commit
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.release_sha }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -96,9 +243,36 @@ jobs:
         run: |
           mkdir -p dist
           cp target/${{ matrix.target }}/release/agy-bridge dist/agy-bridge
-          tar -czf ${{ matrix.artifact }}.tar.gz -C dist agy-bridge
+          tar -czf ${{ matrix.artifact }}-${{ needs.plan.outputs.tag }}.tar.gz -C dist agy-bridge
 
-      - name: Upload to GitHub Release
+      - name: Upload release tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}-${{ needs.plan.outputs.tag }}.tar.gz
+
+  github-release:
+    name: Publish GitHub Release
+    needs: [plan, release-binaries, docker]
+    if: needs.plan.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release tarballs
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: release-assets
+        run: sha256sum *.tar.gz > SHA256SUMS.txt
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ matrix.artifact }}.tar.gz
+          tag_name: ${{ needs.plan.outputs.tag }}
+          name: "agy-bridge ${{ needs.plan.outputs.tag }}"
+          generate_release_notes: true
+          files: release-assets/*

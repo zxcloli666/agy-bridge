@@ -38,6 +38,7 @@ async fn start_live_bridge() -> (String, TempDir, Arc<AcpSupervisor>) {
         sse_ping_interval: Duration::from_secs(10),
         max_body_bytes: 20 * 1024 * 1024,
         request_timeout: Some(Duration::from_secs(120)),
+        check_updates: false,
     });
 
     let store = Arc::new(Store::open(&config.db_path()).unwrap());

@@ -76,6 +76,7 @@ impl TestServer {
             sse_ping_interval: Duration::from_secs(5),
             max_body_bytes: 10 * 1024 * 1024,
             request_timeout: Some(Duration::from_secs(30)),
+            check_updates: false,
         });
 
         let store = Arc::new(Store::open(&config.db_path()).unwrap());
