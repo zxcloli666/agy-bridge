@@ -12,7 +12,7 @@
 [![Rust](https://img.shields.io/badge/written%20in-100%25%20Rust-orange.svg)](Cargo.toml)
 [![Docker](https://img.shields.io/badge/docker-ghcr.io-2496ED.svg)](https://github.com/zxcloli666/agy-bridge/pkgs/container/agy-bridge)
 
-[Why this exists](#why-this-exists) · [Quick Start (60s)](#quick-start-in-60-seconds) · [Claude Desktop](#use-with-claude-desktop) · [Claude Code](#use-with-claude-code) · [Model Routing](#custom-model-routing) · [FAQ](#faq) · [Technical Docs](TECHNICAL.md)
+[Why this exists](#why-this-exists) · [Quick Start (60s)](#quick-start-in-60-seconds) · [Claude Desktop](#use-with-claude-desktop-no-anthropic-account-needed) · [Claude Code](#use-with-claude-code) · [Model Routing](#custom-model-routing) · [FAQ](#faq) · [Technical Docs](TECHNICAL.md)
 
 </div>
 
@@ -98,18 +98,44 @@ That's it. Your local Anthropic-compatible API is now live at **`http://127.0.0.
 
 ---
 
-## Use with Claude Desktop
+## Use with Claude Desktop (No Anthropic Account Needed)
 
-Run **Claude Desktop** with Gemini 4 & Antigravity models — no Anthropic API key required:
+Run the **Code** and **Cowork** tabs inside **Claude Desktop** (macOS 14+ and Windows 10/11) via its built-in **Gateway / Third-Party Inference** mode — no Claude subscription or Anthropic login required:
 
-1. Open **Claude Desktop** → **Settings** → **Third-Party Inference / Custom API Provider** (or Gateway settings).
-2. Set **Base URL** to:
+1. **Install Claude Desktop and stop at the login screen**
+   Download from [claude.com/download](https://claude.com/download) and launch it. Do **not** sign in or create an Anthropic account.
+2. **Enable Developer Mode**
+   - **macOS**: Menu bar → `Help` → `Troubleshooting` → `Enable Developer Mode`
+   - **Windows**: Top-left menu (`☰`) → `Help` → `Troubleshooting` → `Enable Developer Mode`
+
+   The app will restart and show a new **Developer** menu.
+3. **Open Third-Party Inference settings**
+   Go to `Developer` → `Configure Third-Party Inference…`, select **Gateway**, and fill in **Connection** exactly like this (**no `/v1` suffix**):
+
    ```text
-   http://127.0.0.1:8080
+   Inference provider:   Gateway
+   Gateway base URL:     http://127.0.0.1:8080
+   Gateway API key:      local-agy-bridge
+   Credential kind:      Static API key
+   Gateway auth scheme:  x-api-key   (Bearer also works)
    ```
-   *(If your client expects a `/v1` suffix, use `http://127.0.0.1:8080/v1`.)*
-3. Set **API Key** to any non-empty string (e.g. `local-agy-bridge`), unless you configured `AGY_BRIDGE_API_KEY` in `.env`.
-4. Pick your model from the dropdown — `Fable 5.2`, `Opus 5.5`, `Sonnet 5.5`, `Haiku 5.5`, `Gemini 4 Neon / Carbon / Hydrogen`, or `Antigravity Orchestrator`.
+
+   *(If you set `AGY_BRIDGE_API_KEY` in `.env`, paste that value as `Gateway API key`.)*
+4. **Leave `Models` empty**
+   Claude Desktop automatically fetches `http://127.0.0.1:8080/v1/models` and populates the model picker (`Fable 5.2`, `Opus 5.5`, `Sonnet 5.5`, `Haiku 5.5`, `Gemini 4`, and `Antigravity Orchestrator`).
+5. **Apply, restart, and launch in Gateway mode**
+   Click **Apply Changes** → **Save & Restart**. On the start screen, choose your configured **inference provider** (not the Anthropic login), open the **Code** tab, pick a local folder, and send a message.
+
+<details>
+<summary><strong>Claude Desktop troubleshooting</strong></summary>
+
+- **Still seeing the normal Anthropic sign-in screen?** Fully quit Claude Desktop (`Cmd+Q` on macOS, Task Manager on Windows) and reopen it.
+- **`"Gateway was unreachable"`**: Confirm `agy-bridge` is running (`curl http://127.0.0.1:8080/health`) and check that `Gateway base URL` is exactly `http://127.0.0.1:8080` (no `/v1`).
+- **`"Error 403: Forbidden"`**: You picked the standard Anthropic login flow — restart and choose your configured Gateway provider instead.
+- **Note**: Claude Desktop ignores `ANTHROPIC_BASE_URL` and `~/.claude/settings.json` — those are only for the `claude` CLI.
+- **Logs**: `~/Library/Logs/Claude-3p/main.log` (macOS) or `%LOCALAPPDATA%\Claude-3p\Logs\main.log` (Windows).
+
+</details>
 
 ---
 

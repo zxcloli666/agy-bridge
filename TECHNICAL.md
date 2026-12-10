@@ -107,7 +107,7 @@ curl -s http://127.0.0.1:8080/v1/messages \
 
 ### Claude Desktop / Third-Party Anthropic Clients
 
-Point the custom Anthropic API Base URL to `http://127.0.0.1:8080` (or `http://127.0.0.1:8080/v1` depending on whether the client appends `/v1/messages` or `/messages`), and set any API key (or match `AGY_BRIDGE_API_KEY` if configured).
+In Claude Desktop, enable Developer Mode (`Help → Troubleshooting → Enable Developer Mode`), open `Developer → Configure Third-Party Inference…`, choose `Gateway`, set `Gateway base URL` to `http://127.0.0.1:8080` (without `/v1`), set any static API key (or match `AGY_BRIDGE_API_KEY`), leave `Models` empty, and click `Apply Changes` → `Save & Restart`. For other third-party clients, point the Anthropic Base URL to `http://127.0.0.1:8080` (or `http://127.0.0.1:8080/v1` if the client appends `/messages`).
 
 ## Model Mapping
 
