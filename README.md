@@ -79,7 +79,11 @@ agy   # sign in with your Google account once
 
 ### 2. Run `agy-bridge`
 
-**Option A — Native binary (macOS / Linux, fastest):**
+**Option A — Prebuilt binary (macOS / Linux / Windows):**
+
+Download the latest archive for your OS from [GitHub Releases](https://github.com/zxcloli666/agy-bridge/releases/latest), unpack it, and run `agy-bridge` (or `agy-bridge.exe` on Windows).
+
+Or build from source:
 
 ```bash
 git clone https://github.com/zxcloli666/agy-bridge.git

@@ -79,7 +79,11 @@ agy   # войди в свой Google-аккаунт один раз
 
 ### 2. Запусти `agy-bridge`
 
-**Вариант A — нативный бинарник (macOS / Linux, быстрее всего):**
+**Вариант A — готовый бинарник (macOS / Linux / Windows):**
+
+Скачай свежий архив под свою ОС в [GitHub Releases](https://github.com/zxcloli666/agy-bridge/releases/latest), распакуй и запусти `agy-bridge` (или `agy-bridge.exe` на Windows).
+
+Или собери из исходников:
 
 ```bash
 git clone https://github.com/zxcloli666/agy-bridge.git

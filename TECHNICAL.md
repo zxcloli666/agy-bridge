@@ -157,7 +157,7 @@ cargo test --test live_agy -- --ignored --nocapture
 
 ## Releases & Update Check
 
-- **Automated Releases**: Include `!release: patch`, `!release: minor`, or `!release: major` in a commit message pushed to `main` (or trigger `Build & Release` via `workflow_dispatch`). Starting from `0.0.0`, CI automatically computes the next semver version, updates `Cargo.toml`/`Cargo.lock`, tags `vX.Y.Z`, builds Linux + macOS tarballs and multi-arch Docker images (`ghcr.io/zxcloli666/agy-bridge`), and publishes a GitHub Release with `SHA256SUMS.txt`.
+- **Automated Releases**: Include `!release: patch`, `!release: minor`, or `!release: major` in a commit message pushed to `main` (or trigger `Build & Release` via `workflow_dispatch`). Starting from `0.0.0`, CI automatically computes the next semver version, updates `Cargo.toml`/`Cargo.lock`, tags `vX.Y.Z`, builds Linux, macOS, and Windows binaries plus multi-arch Docker images (`ghcr.io/zxcloli666/agy-bridge`), and publishes a GitHub Release with `SHA256SUMS.txt`.
 - **Startup Update Check**: On boot, `agy-bridge` checks GitHub Releases asynchronously (4s timeout, non-fatal if offline) and logs a notice if a newer version is available. Set `AGY_BRIDGE_CHECK_UPDATES=false` to disable.
 
 ## License

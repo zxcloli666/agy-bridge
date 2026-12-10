@@ -275,12 +275,19 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             artifact: agy-bridge-linux-x86_64
+            archive: tar.gz
           - os: macos-15
             target: aarch64-apple-darwin
             artifact: agy-bridge-macos-arm64
+            archive: tar.gz
           - os: macos-15-intel
             target: x86_64-apple-darwin
             artifact: agy-bridge-macos-x86_64
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: agy-bridge-windows-x86_64
+            archive: zip
     steps:
       - name: Checkout release commit
         uses: actions/checkout@v4
@@ -300,17 +307,27 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }} --bin agy-bridge
 
-      - name: Package tarball
+      - name: Package tarball (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
           mkdir -p dist
           cp target/${{ matrix.target }}/release/agy-bridge dist/agy-bridge
           tar -czf ${{ matrix.artifact }}-${{ needs.plan.outputs.tag }}.tar.gz -C dist agy-bridge
 
-      - name: Upload release tarball artifact
+      - name: Package zip (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/agy-bridge.exe" "dist/agy-bridge.exe"
+          Compress-Archive -Path "dist/agy-bridge.exe" -DestinationPath "${{ matrix.artifact }}-${{ needs.plan.outputs.tag }}.zip" -Force
+
+      - name: Upload release archive artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: ${{ matrix.artifact }}-${{ needs.plan.outputs.tag }}.tar.gz
+          path: ${{ matrix.artifact }}-${{ needs.plan.outputs.tag }}.${{ matrix.archive }}
 
   github-release:
     name: Publish GitHub Release
@@ -320,7 +337,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Download release tarballs
+      - name: Download release archives
         uses: actions/download-artifact@v4
         with:
           pattern: agy-bridge-*
@@ -329,7 +346,7 @@ jobs:
 
       - name: Generate SHA256 checksums
         working-directory: release-assets
-        run: sha256sum *.tar.gz > SHA256SUMS.txt
+        run: sha256sum agy-bridge-* > SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
