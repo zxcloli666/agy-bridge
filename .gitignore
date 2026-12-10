@@ -1,0 +1,25 @@
+# Rust build outputs
+/target
+**/*.rs.bk
+
+# Local runtime state & SQLite databases
+/data
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Local environment overrides (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+
+# Logs & OS / editor artifacts
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

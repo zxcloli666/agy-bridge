@@ -1,0 +1,613 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+
+use agy_bridge::acp::client::AcpSupervisor;
+use agy_bridge::bridge::BridgeEngine;
+use agy_bridge::config::Config;
+use agy_bridge::mcp::McpRegistry;
+use agy_bridge::server::build_router;
+use agy_bridge::store::Store;
+
+fn mock_acp_binary() -> PathBuf {
+    // Build or locate examples/mock_acp
+    let mut path = std::env::current_exe().unwrap();
+    // current_exe is target/debug/deps/integration-<hash>
+    path.pop(); // deps
+    path.pop(); // debug
+    path.push("examples");
+    path.push(if cfg!(windows) {
+        "mock_acp.exe"
+    } else {
+        "mock_acp"
+    });
+    assert!(
+        path.exists(),
+        "mock_acp example binary not found at {}. Run `cargo build --example mock_acp` first.",
+        path.display()
+    );
+    path
+}
+
+struct TestServer {
+    base_url: String,
+    client: reqwest::Client,
+    _dir: TempDir,
+    acp: Arc<AcpSupervisor>,
+}
+
+impl TestServer {
+    async fn start(api_key: Option<String>) -> Self {
+        let dir = TempDir::new().unwrap();
+        let bin = mock_acp_binary();
+
+        let config = Arc::new(Config {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            api_key,
+            agy_bin: bin.to_string_lossy().to_string(),
+            agy_app_data_dir: "agy-bridge-test".to_string(),
+            agy_extra_args: vec!["--mock".to_string()],
+            data_dir: dir.path().to_path_buf(),
+            default_model: "claude-sonnet-5-5-medium".to_string(),
+            model_map: HashMap::new(),
+            expose_all_models: false,
+            max_input_tokens: 200_000,
+            allow_builtin_tools: false,
+            session_idle_ttl: Duration::from_secs(300),
+            tool_timeout: Duration::from_secs(30),
+            max_concurrency: 8,
+            sse_ping_interval: Duration::from_secs(5),
+            max_body_bytes: 10 * 1024 * 1024,
+            request_timeout: Some(Duration::from_secs(30)),
+        });
+
+        let store = Arc::new(Store::open(&config.db_path()).unwrap());
+        let acp = Arc::new(AcpSupervisor::new(
+            config.agy_bin.clone(),
+            config.agy_app_data_dir.clone(),
+            config.agy_extra_args.clone(),
+            config.workspace_dir(),
+            config.allow_builtin_tools,
+        ));
+        acp.ensure_started().await.unwrap();
+
+        let mcp = Arc::new(McpRegistry::new(config.tool_timeout));
+        let engine = Arc::new(BridgeEngine::new(config, acp.clone(), mcp, store));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        engine.set_internal_port(addr.port()).await;
+
+        let router = build_router(engine);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        Self {
+            base_url: format!("http://{addr}"),
+            client: reqwest::Client::new(),
+            _dir: dir,
+            acp,
+        }
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        let acp = self.acp.clone();
+        tokio::spawn(async move {
+            acp.shutdown().await;
+        });
+    }
+}
+
+#[tokio::test]
+async fn test_health_models_count_tokens_and_auth() {
+    let srv = TestServer::start(Some("secret-key".to_string())).await;
+
+    // Health is public
+    let h: Value = srv
+        .client
+        .get(format!("{}/health", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(h["status"], "ok");
+    assert_eq!(h["agy_alive"], true);
+
+    // Missing API key -> 401 Anthropic error
+    let unauth = srv
+        .client
+        .get(format!("{}/v1/models", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+    let err_body: Value = unauth.json().await.unwrap();
+    assert_eq!(err_body["type"], "error");
+    assert_eq!(err_body["error"]["type"], "authentication_error");
+
+    // Valid x-api-key -> GET /v1/models
+    let models: Value = srv
+        .client
+        .get(format!("{}/v1/models", srv.base_url))
+        .header("x-api-key", "secret-key")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let model_ids: Vec<&str> = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        model_ids,
+        vec![
+            "claude-fable-5-2",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-gemini-4-carbon",
+            "claude-gemini-4-neon",
+        ]
+    );
+
+    // GET /v1/models/{id} (works for both compact and legacy aliases!)
+    let m: Value = srv
+        .client
+        .get(format!("{}/v1/models/claude-fable-5-2", srv.base_url))
+        .header("Authorization", "Bearer secret-key")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(m["id"], "claude-fable-5-2");
+
+    // POST /v1/messages/count_tokens
+    let cnt: Value = srv
+        .client
+        .post(format!("{}/v1/messages/count_tokens", srv.base_url))
+        .header("x-api-key", "secret-key")
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "system": "Be concise.",
+            "messages": [{"role": "user", "content": "Hello world!"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cnt["input_tokens"].as_u64().unwrap() > 10);
+}
+
+#[tokio::test]
+async fn test_multi_turn_session_reuse_and_cache_savings() {
+    let srv = TestServer::start(None).await;
+
+    // Turn 1
+    let r1: Value = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "system": "PIRATE_MODE",
+            "messages": [{"role": "user", "content": "Secret is MANGO"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reply1 = r1["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(
+        reply1.contains("Ahoy! Turn 1:"),
+        "unexpected reply1: {reply1}"
+    );
+
+    // Turn 2 with full history -> MUST reuse warm ACP session & send delta only!
+    let r2: Value = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "system": "PIRATE_MODE",
+            "messages": [
+                {"role": "user", "content": "Secret is MANGO"},
+                {"role": "assistant", "content": reply1},
+                {"role": "user", "content": "RECALL_PREV"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reply2 = r2["content"][0]["text"].as_str().unwrap();
+    assert!(
+        reply2.contains("Turn=2") && reply2.contains("Secret is MANGO"),
+        "expected reused session Turn=2, got: {reply2}"
+    );
+    assert_eq!(r2["usage"]["cache_read_input_tokens"], 9000);
+
+    // Verify bridge stats report 1 reused session!
+    let stats: Value = srv
+        .client
+        .get(format!("{}/v1/bridge/stats", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stats["stats"]["total_requests"], 2);
+    assert_eq!(stats["stats"]["cache_hit_sessions"], 1);
+}
+
+#[tokio::test]
+async fn test_sse_streaming_with_thinking_and_stop_sequence() {
+    let srv = TestServer::start(None).await;
+
+    let resp = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "stream": true,
+            "thinking": {"type": "enabled", "budget_tokens": 4096},
+            "stop_sequences": ["END_HERE"],
+            "messages": [{"role": "user", "content": "STOP_TEST"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+
+    // Reconstruct streamed text from SSE text_delta events
+    let streamed_text: String = body
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .filter_map(|v| {
+            if v["type"] == "content_block_delta" && v["delta"]["type"] == "text_delta" {
+                v["delta"]["text"].as_str().map(|s| s.to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    assert!(
+        body.contains("event: message_start"),
+        "missing message_start: {body}"
+    );
+    assert!(
+        body.contains("\"type\":\"thinking_delta\""),
+        "missing thinking_delta: {body}"
+    );
+    assert!(
+        body.contains("\"type\":\"signature_delta\""),
+        "missing signature_delta: {body}"
+    );
+    assert!(
+        body.contains("\"type\":\"text_delta\""),
+        "missing text_delta: {body}"
+    );
+    assert_eq!(
+        streamed_text, "Alpha Beta ",
+        "unexpected streamed text: {streamed_text}"
+    );
+    assert!(
+        !body.contains("Gamma Delta"),
+        "leaked text after stop sequence: {body}"
+    );
+    assert!(
+        body.contains("\"stop_reason\":\"stop_sequence\""),
+        "wrong stop_reason: {body}"
+    );
+    assert!(
+        body.contains("\"stop_sequence\":\"END_HERE\""),
+        "missing stop_sequence value: {body}"
+    );
+    assert!(
+        body.contains("event: message_stop"),
+        "missing message_stop: {body}"
+    );
+}
+
+#[tokio::test]
+async fn test_images_and_documents() {
+    let srv = TestServer::start(None).await;
+
+    let red_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+    let r_img: Value = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 128,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Describe"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": red_png}}
+                ]
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        r_img["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Saw 1 image(s)")
+    );
+
+    let r_doc: Value = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 128,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Read doc"},
+                    {"type": "document", "title": "notes", "source": {"type": "text", "media_type": "text/plain", "data": "HELLO_DOC"}}
+                ]
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        r_doc["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("HELLO_DOC")
+    );
+}
+
+#[tokio::test]
+async fn test_native_mcp_tool_use_and_tool_result_suspension() {
+    let srv = TestServer::start(None).await;
+
+    let tools = json!([{
+        "name": "get_weather",
+        "description": "Get weather for a city",
+        "input_schema": {
+            "type": "object",
+            "properties": { "city": { "type": "string" } },
+            "required": ["city"]
+        }
+    }]);
+
+    // Turn 1: model invokes MCP tool -> bridge suspends turn and returns Anthropic tool_use!
+    let r1: Value = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "tools": tools,
+            "messages": [{"role": "user", "content": "USE_TOOL:get_weather"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        r1["stop_reason"], "tool_use",
+        "expected tool_use stop_reason: {r1}"
+    );
+    let tool_block = r1["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["type"] == "tool_use")
+        .expect("missing tool_use content block");
+    let tool_use_id = tool_block["id"].as_str().unwrap().to_string();
+    assert_eq!(tool_block["name"], "get_weather");
+    assert_eq!(tool_block["input"]["city"], "Tokyo");
+
+    // Turn 2: client returns tool_result -> bridge resumes exact suspended ACP turn!
+    let r2: Value = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "tools": tools,
+            "messages": [
+                {"role": "user", "content": "USE_TOOL:get_weather"},
+                {"role": "assistant", "content": [tool_block]},
+                {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": tool_use_id,
+                    "content": "Sunny 24C"
+                }]}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(r2["stop_reason"], "end_turn", "unexpected r2: {r2}");
+    let txt = r2["content"][0]["text"].as_str().unwrap();
+    assert!(
+        txt.contains("Sunny 24C"),
+        "expected tool result in reply: {txt}"
+    );
+}
+
+#[tokio::test]
+async fn test_crash_recovery_and_batches_and_legacy_complete() {
+    let srv = TestServer::start(None).await;
+
+    // 1. Trigger mock_acp crash -> request fails cleanly
+    let crashed = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "TRIGGER_CRASH"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(crashed.status().is_server_error());
+
+    // 2. Next request MUST automatically respawn mock_acp and succeed!
+    let recovered: Value = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "Back online?"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        recovered["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Back online?")
+    );
+    assert!(srv.acp.restart_count() >= 1);
+
+    // 3. Legacy POST /v1/complete
+    let legacy: Value = srv
+        .client
+        .post(format!("{}/v1/complete", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "prompt": "Hello legacy",
+            "max_tokens_to_sample": 64
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(legacy["type"], "completion");
+    assert!(
+        legacy["completion"]
+            .as_str()
+            .unwrap()
+            .contains("Hello legacy")
+    );
+
+    // 4. Message Batches API end-to-end
+    let batch: Value = srv
+        .client
+        .post(format!("{}/v1/messages/batches", srv.base_url))
+        .json(&json!({
+            "requests": [
+                {
+                    "custom_id": "item-1",
+                    "params": {
+                        "model": "claude-haiku-4-5",
+                        "max_tokens": 64,
+                        "messages": [{"role": "user", "content": "Batch One"}]
+                    }
+                },
+                {
+                    "custom_id": "item-2",
+                    "params": {
+                        "model": "claude-haiku-4-5",
+                        "max_tokens": 64,
+                        "messages": [{"role": "user", "content": "Batch Two"}]
+                    }
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let batch_id = batch["id"].as_str().unwrap().to_string();
+
+    // Poll until ended
+    for _ in 0..40 {
+        let status: Value = srv
+            .client
+            .get(format!("{}/v1/messages/batches/{batch_id}", srv.base_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if status["processing_status"] == "ended" {
+            assert_eq!(status["request_counts"]["succeeded"], 2);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let jsonl = srv
+        .client
+        .get(format!(
+            "{}/v1/messages/batches/{batch_id}/results",
+            srv.base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let lines: Vec<Value> = jsonl
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["custom_id"], "item-1");
+    assert_eq!(lines[0]["result"]["type"], "succeeded");
+    assert_eq!(lines[1]["custom_id"], "item-2");
+    assert_eq!(lines[1]["result"]["type"], "succeeded");
+}

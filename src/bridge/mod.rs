@@ -1,0 +1,2062 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use dashmap::{DashMap, DashSet};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::{Mutex, Semaphore, mpsc};
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+use crate::acp::client::AcpSupervisor;
+use crate::acp::protocol::{
+    AcpMcpServerHttp, AcpPromptBlock, AcpResource, AcpSessionEvent, AcpUsage,
+};
+use crate::anthropic::error::ApiError;
+use crate::anthropic::models::ModelMapper;
+use crate::anthropic::tokens::estimate_text_tokens;
+use crate::anthropic::types::{
+    ContentBlock, DocumentSource, ImageSource, Message, MessageContent, MessagesRequest,
+    MessagesResponse, ResponseContentBlock, StopReason, SystemPrompt, ThinkingConfig, ToolChoice,
+    ToolDefinition, ToolResultContent, Usage,
+};
+use crate::config::Config;
+use crate::mcp::{IncomingToolCall, McpRegistry, McpToolResult};
+use crate::store::Store;
+
+/// Events delivered from a running ACP turn to the HTTP streaming/non-streaming handler.
+#[derive(Debug, Clone)]
+pub enum TurnStreamItem {
+    ThinkingDelta(String),
+    TextDelta(String),
+    ToolCalls(Vec<IncomingToolCall>),
+    Finished {
+        stop_reason: StopReason,
+        stop_sequence: Option<String>,
+        usage: Usage,
+    },
+    Error(ApiError),
+}
+
+/// Shared broker linking a long-lived background `session/prompt` task to
+/// one or more sequential HTTP request consumers (across `tool_use` -> `tool_result` handoffs).
+struct TurnBroker {
+    agy_session_id: String,
+    model_used: String,
+    system_hash: String,
+    tools_hash: Mutex<String>,
+    mcp_token: Option<String>,
+    /// Swappable channel for the currently attached HTTP response consumer.
+    consumer: Mutex<Option<mpsc::UnboundedSender<TurnStreamItem>>>,
+    /// Small queue for items produced in the brief instant before the next consumer attaches.
+    backlog: Mutex<Vec<TurnStreamItem>>,
+    /// True while the turn is intentionally paused waiting for client `tool_result`.
+    awaiting_tool_result: AtomicBool,
+    /// True once the underlying `session/prompt` has completed or failed.
+    completed: AtomicBool,
+    /// Accumulated assistant content for updating SQLite prefix hash upon completion.
+    acc_text: Mutex<String>,
+    acc_tool_uses: Mutex<Vec<IncomingToolCall>>,
+}
+
+impl TurnBroker {
+    fn new(
+        agy_session_id: String,
+        model_used: String,
+        system_hash: String,
+        tools_hash: String,
+        mcp_token: Option<String>,
+    ) -> Self {
+        Self {
+            agy_session_id,
+            model_used,
+            system_hash,
+            tools_hash: Mutex::new(tools_hash),
+            mcp_token,
+            consumer: Mutex::new(None),
+            backlog: Mutex::new(Vec::new()),
+            awaiting_tool_result: AtomicBool::new(false),
+            completed: AtomicBool::new(false),
+            acc_text: Mutex::new(String::new()),
+            acc_tool_uses: Mutex::new(Vec::new()),
+        }
+    }
+
+    async fn attach_consumer(&self) -> mpsc::UnboundedReceiver<TurnStreamItem> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut backlog = self.backlog.lock().await;
+        for item in backlog.drain(..) {
+            let _ = tx.send(item);
+        }
+        *self.consumer.lock().await = Some(tx);
+        rx
+    }
+
+    async fn detach_consumer(&self) {
+        *self.consumer.lock().await = None;
+    }
+
+    async fn emit(&self, item: TurnStreamItem) {
+        let mut consumer_guard = self.consumer.lock().await;
+        if let Some(tx) = consumer_guard.as_ref() {
+            if tx.send(item.clone()).is_ok() {
+                return;
+            }
+            *consumer_guard = None;
+        }
+        drop(consumer_guard);
+        self.backlog.lock().await.push(item);
+    }
+}
+
+/// Handle returned to HTTP endpoints for reading a streaming or non-streaming turn.
+/// Dropping this handle while the turn is active (and NOT parked awaiting `tool_result`)
+/// cancels the underlying `agy acp` turn to stop token generation immediately.
+pub struct ActiveTurnStream {
+    pub message_id: String,
+    pub requested_model: String,
+    pub agy_session_id: String,
+    pub session_reused: bool,
+    pub include_thinking: bool,
+    pub stop_sequences: Vec<String>,
+    pub max_tokens: u32,
+    pub request_messages: Vec<Message>,
+    pub rx: mpsc::UnboundedReceiver<TurnStreamItem>,
+    broker: Arc<TurnBroker>,
+    acp: Arc<AcpSupervisor>,
+    store: Arc<Store>,
+    started_at: Instant,
+    finished_normally: bool,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl ActiveTurnStream {
+    pub fn mark_finished(&mut self) {
+        self.finished_normally = true;
+    }
+
+    pub async fn persist_completion(
+        &self,
+        assistant_blocks: &[ResponseContentBlock],
+        stop_reason: StopReason,
+        usage: &Usage,
+    ) {
+        let duration_ms = self.started_at.elapsed().as_millis() as u64;
+        let cached = usage.cache_read_input_tokens.unwrap_or(0);
+
+        // NEVER persist a mid-tool-call suspended session as a resumable prefix in SQLite!
+        // The ACP turn is still parked waiting for `tool_result`; only persist once the
+        // ACP turn completes cleanly (e.g., EndTurn / StopSequence / MaxTokens).
+        if stop_reason != StopReason::ToolUse {
+            let mut updated_msgs = self.request_messages.clone();
+            let blocks: Vec<ContentBlock> = assistant_blocks
+                .iter()
+                .filter_map(|b| match b {
+                    ResponseContentBlock::Text { text } => Some(ContentBlock::Text {
+                        text: text.clone(),
+                        cache_control: None,
+                    }),
+                    ResponseContentBlock::ToolUse { id, name, input } => {
+                        Some(ContentBlock::ToolUse {
+                            id: id.clone(),
+                            name: name.clone(),
+                            input: input.clone(),
+                            cache_control: None,
+                        })
+                    }
+                    ResponseContentBlock::Thinking { .. } => None,
+                })
+                .collect();
+
+            if !blocks.is_empty() {
+                updated_msgs.push(Message {
+                    role: "assistant".to_string(),
+                    content: MessageContent::Blocks(blocks),
+                });
+            }
+
+            let new_prefix_hash = compute_messages_hash(&self.broker.system_hash, &updated_msgs);
+            let current_tools_hash = self.broker.tools_hash.lock().await.clone();
+
+            if let Err(e) = self.store.upsert_session(
+                &self.agy_session_id,
+                &new_prefix_hash,
+                &self.broker.system_hash,
+                &current_tools_hash,
+                &self.broker.model_used,
+                self.broker.mcp_token.as_deref(),
+                updated_msgs.len(),
+                usage.input_tokens,
+                usage.output_tokens,
+                cached,
+            ) {
+                warn!(error = %e, "Failed to persist session state in SQLite");
+            }
+        }
+
+        if let Err(e) = self.store.record_request(
+            &self.agy_session_id,
+            &self.requested_model,
+            self.session_reused,
+            usage.input_tokens,
+            usage.output_tokens,
+            cached,
+            duration_ms,
+        ) {
+            warn!(error = %e, "Failed to record request telemetry in SQLite");
+        }
+    }
+}
+
+impl Drop for ActiveTurnStream {
+    fn drop(&mut self) {
+        if !self.finished_normally
+            && !self.broker.awaiting_tool_result.load(Ordering::SeqCst)
+            && !self.broker.completed.load(Ordering::SeqCst)
+        {
+            let acp = self.acp.clone();
+            let sid = self.agy_session_id.clone();
+            debug!(session_id = %sid, "Client disconnected mid-turn; sending session/cancel to agy");
+            tokio::spawn(async move {
+                acp.cancel_session(&sid).await;
+            });
+        }
+    }
+}
+
+/// Core orchestration engine mapping Anthropic API calls to stateful `agy acp` sessions.
+pub struct BridgeEngine {
+    pub config: Arc<Config>,
+    pub acp: Arc<AcpSupervisor>,
+    pub mcp: Arc<McpRegistry>,
+    pub store: Arc<Store>,
+    pub mapper: Arc<ModelMapper>,
+    http_client: reqwest::Client,
+    concurrency: Arc<Semaphore>,
+    /// Per-ACP-session mutex so concurrent requests on the same session serialize cleanly.
+    session_locks: DashMap<String, Arc<Mutex<()>>>,
+    /// ACP sessions currently executing or parked mid-tool-call (never reused via prefix match).
+    busy_sessions: DashSet<String>,
+    /// Parked turns waiting for a client `tool_result` (indexed by `tool_use_id`).
+    parked_turns: DashMap<String, Arc<TurnBroker>>,
+    /// Active MCP token -> latest `agy_session_id` mapping.
+    session_mcp_tokens: DashMap<String, String>,
+    /// LRU order of currently open ACP sessions (evicts oldest idle session past cap to prevent MCP bloat).
+    open_session_lru: Mutex<std::collections::VecDeque<String>>,
+    /// Actual bound loopback port for internal MCP server URLs.
+    internal_port: Mutex<u16>,
+}
+
+impl BridgeEngine {
+    pub fn new(
+        config: Arc<Config>,
+        acp: Arc<AcpSupervisor>,
+        mcp: Arc<McpRegistry>,
+        store: Arc<Store>,
+    ) -> Self {
+        let mapper = Arc::new(
+            ModelMapper::new(
+                config.default_model.clone(),
+                config.model_map.clone(),
+                config.expose_all_models,
+            )
+            .with_max_input_tokens(config.max_input_tokens),
+        );
+        let http_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .user_agent(concat!("agy-bridge/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .expect("Failed to construct reqwest client");
+        let port = config.port;
+        let max_conc = config.max_concurrency;
+        Self {
+            config,
+            acp,
+            mcp,
+            store,
+            mapper,
+            http_client,
+            concurrency: Arc::new(Semaphore::new(max_conc)),
+            session_locks: DashMap::new(),
+            busy_sessions: DashSet::new(),
+            parked_turns: DashMap::new(),
+            session_mcp_tokens: DashMap::new(),
+            open_session_lru: Mutex::new(std::collections::VecDeque::new()),
+            internal_port: Mutex::new(port),
+        }
+    }
+
+    pub async fn set_internal_port(&self, port: u16) {
+        *self.internal_port.lock().await = port;
+    }
+
+    fn session_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
+        self.session_locks
+            .entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Background task that periodically closes idle ACP sessions to save memory
+    /// while preserving their IDs in SQLite for transparent `session/resume`.
+    pub fn start_idle_sweeper(self: &Arc<Self>) {
+        let engine = self.clone();
+        let ttl = engine.config.session_idle_ttl;
+        if ttl.is_zero() {
+            return;
+        }
+        tokio::spawn(async move {
+            let interval = (ttl / 4).max(Duration::from_secs(60));
+            let mut ticker = tokio::time::interval(interval);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let cutoff = (chrono::Utc::now()
+                    - chrono::Duration::from_std(ttl)
+                        .unwrap_or_else(|_| chrono::Duration::minutes(30)))
+                .to_rfc3339();
+                if let Ok(idle_ids) = engine.store.find_idle_sessions(&cutoff) {
+                    for sid in idle_ids {
+                        if let Some((_, tok)) = engine.session_mcp_tokens.remove(&sid) {
+                            engine.mcp.unregister_session(&tok);
+                        }
+                        engine.acp.close_session(&sid).await;
+                        engine.session_locks.remove(&sid);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Start a streaming turn (used by both `stream: true` and `stream: false` handlers).
+    pub async fn start_message_turn(
+        self: &Arc<Self>,
+        req: MessagesRequest,
+    ) -> Result<ActiveTurnStream, ApiError> {
+        if req.messages.is_empty() {
+            return Err(ApiError::invalid_request("`messages` must not be empty"));
+        }
+
+        let permit = self
+            .concurrency
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ApiError::overloaded("Server shutting down"))?;
+
+        let started_at = Instant::now();
+        let message_id = format!("msg_{}", &Uuid::new_v4().simple().to_string()[..24]);
+        let include_thinking = req
+            .thinking
+            .as_ref()
+            .map(ThinkingConfig::is_enabled)
+            .unwrap_or(false);
+        let stop_sequences = req.stop_sequences.clone().unwrap_or_default();
+
+        // 1. Check if this request is delivering `tool_result` for a suspended MCP turn!
+        let incoming_tool_results = extract_last_user_tool_results(&req.messages);
+        if !incoming_tool_results.is_empty() {
+            let mut matched_broker: Option<Arc<TurnBroker>> = None;
+            for (tid, _) in &incoming_tool_results {
+                if let Some((_, broker)) = self.parked_turns.remove(tid) {
+                    matched_broker = Some(broker);
+                }
+            }
+            if let Some(broker) = matched_broker {
+                info!(
+                    session_id = %broker.agy_session_id,
+                    tool_results = incoming_tool_results.len(),
+                    "Resuming suspended ACP turn with client tool_result(s)"
+                );
+                // If client dynamically loaded more tools (e.g. via ToolSearch), update tools_hash & MCP registry
+                let (latest_tools, _) = partition_tools(&req);
+                let latest_tools_hash = compute_tools_hash(&latest_tools);
+                *broker.tools_hash.lock().await = latest_tools_hash;
+                if let Some(ref tok) = broker.mcp_token {
+                    self.mcp.update_tools(tok, latest_tools);
+                }
+                // Attach new consumer BEFORE resolving MCP oneshots so no continuation tokens are lost!
+                broker.awaiting_tool_result.store(false, Ordering::SeqCst);
+                let rx = broker.attach_consumer().await;
+
+                for (tid, result) in incoming_tool_results {
+                    let mcp_res = self.convert_tool_result_to_mcp(&result).await;
+                    self.mcp.resolve_tool_call(&tid, mcp_res);
+                }
+
+                return Ok(ActiveTurnStream {
+                    message_id,
+                    requested_model: req.model,
+                    agy_session_id: broker.agy_session_id.clone(),
+                    session_reused: true,
+                    include_thinking,
+                    stop_sequences,
+                    max_tokens: req.max_tokens,
+                    request_messages: req.messages,
+                    rx,
+                    broker,
+                    acp: self.acp.clone(),
+                    store: self.store.clone(),
+                    started_at,
+                    finished_normally: false,
+                    _permit: permit,
+                });
+            }
+        }
+
+        // 2. Normal turn (or fresh conversation / branch / post-restart resume)
+        let available_models = self.acp.available_models().await;
+        let resolved_model = self.mapper.resolve(
+            &req.model,
+            req.thinking.as_ref(),
+            req.output_config.as_ref(),
+            &available_models,
+        );
+
+        let system_text = req
+            .system
+            .as_ref()
+            .map(SystemPrompt::to_plain_text)
+            .unwrap_or_default();
+        let (active_tools, has_server_web_tools) = partition_tools(&req);
+        let system_hash = compute_system_hash(&system_text, req.output_config.as_ref());
+        let tools_hash = compute_tools_hash(&active_tools);
+
+        // Try prefix matching against stored sessions using all messages BEFORE the new trailing turn!
+        let split_idx = find_delta_split_index(&req.messages);
+        let prefix_msgs = &req.messages[..split_idx];
+        let delta_msgs = &req.messages[split_idx..];
+
+        let mut reused_session: Option<(
+            String,
+            Option<String>,
+            Option<mpsc::UnboundedReceiver<IncomingToolCall>>,
+        )> = None;
+        if !prefix_msgs.is_empty() {
+            let prefix_hash = compute_messages_hash(&system_hash, prefix_msgs);
+            if let Ok(Some(rec)) =
+                self.store
+                    .find_session_by_prefix(&prefix_hash, &system_hash, &tools_hash)
+            {
+                if self.busy_sessions.contains(&rec.agy_session_id) {
+                    warn!(
+                        session_id = %rec.agy_session_id,
+                        "Skipping busy ACP session; creating fresh session instead"
+                    );
+                } else {
+                    // Register MCP tools BEFORE session/resume so agy's tools/list immediately sees them!
+                    let (mcp_servers, mcp_tok, mcp_rx) = self
+                        .prepare_mcp_for_resume(
+                            &active_tools,
+                            rec.mcp_token.as_deref(),
+                            &rec.agy_session_id,
+                        )
+                        .await;
+                    if self
+                        .acp
+                        .ensure_session_loaded(&rec.agy_session_id, mcp_servers)
+                        .await
+                        .is_ok()
+                    {
+                        info!(
+                            session_id = %rec.agy_session_id,
+                            prefix_msgs = prefix_msgs.len(),
+                            delta_msgs = delta_msgs.len(),
+                            "Reusing warm ACP session (delta-only prompt for max cache hit)"
+                        );
+                        reused_session = Some((rec.agy_session_id, mcp_tok, mcp_rx));
+                    }
+                }
+            }
+        }
+
+        let (agy_session_id, session_reused, mcp_token, mcp_tool_rx, prompt_blocks) =
+            if let Some((sid, existing_mcp_token, mcp_rx)) = reused_session {
+                let blocks = self
+                    .build_delta_prompt_blocks(delta_msgs, req.tool_choice.as_ref())
+                    .await?;
+                (sid, true, existing_mcp_token, mcp_rx, blocks)
+            } else {
+                // Create a brand new ACP session with full system prompt + optional MCP tool server
+                let (mcp_servers, mcp_tok, mcp_server_name, mcp_tool_rx) =
+                    if !active_tools.is_empty() {
+                        let (tool_tx, tool_rx) = mpsc::unbounded_channel();
+                        let tok = self.mcp.register_session(active_tools.clone(), tool_tx);
+                        let srv_name = format!("agybridge_{}", &tok[..8]);
+                        let port = *self.internal_port.lock().await;
+                        let srv = AcpMcpServerHttp {
+                            kind: "http".to_string(),
+                            name: srv_name.clone(),
+                            url: format!("http://127.0.0.1:{port}/_internal/mcp/{tok}"),
+                            headers: vec![],
+                        };
+                        (vec![srv], Some(tok), Some(srv_name), Some(tool_rx))
+                    } else {
+                        (vec![], None, None, None)
+                    };
+
+                let (session_sys_append, inline_sys_prefix) = build_bridge_system_prompt(
+                    &system_text,
+                    &active_tools,
+                    mcp_server_name.as_deref(),
+                    has_server_web_tools,
+                    req.output_config.as_ref(),
+                    self.config.allow_builtin_tools,
+                );
+
+                let sess = self
+                    .acp
+                    .create_session(
+                        if session_sys_append.is_empty() {
+                            None
+                        } else {
+                            Some(session_sys_append.as_str())
+                        },
+                        mcp_servers,
+                    )
+                    .await
+                    .map_err(|e| {
+                        if let Some(ref tok) = mcp_tok {
+                            self.mcp.unregister_session(tok);
+                        }
+                        map_acp_error(e)
+                    })?;
+
+                if let Some(ref tok) = mcp_tok {
+                    self.mcp.bind_agy_session(tok, &sess.session_id);
+                    self.session_mcp_tokens
+                        .insert(sess.session_id.clone(), tok.clone());
+                }
+
+                let mut blocks = self
+                    .build_bootstrap_prompt_blocks(&req.messages, req.tool_choice.as_ref())
+                    .await?;
+                if let Some(sys_prefix) = inline_sys_prefix {
+                    blocks.insert(0, AcpPromptBlock::Text { text: sys_prefix });
+                }
+                (sess.session_id, false, mcp_tok, mcp_tool_rx, blocks)
+            };
+
+        // Record LRU & evict oldest idle ACP session if > 8 live sessions are open
+        self.touch_open_session(&agy_session_id).await;
+
+        // Configure model and thought level for this turn
+        self.acp
+            .configure_session(
+                &agy_session_id,
+                &resolved_model.agy_model_id,
+                resolved_model.thought_level.as_deref(),
+            )
+            .await
+            .map_err(map_acp_error)?;
+
+        let broker = Arc::new(TurnBroker::new(
+            agy_session_id.clone(),
+            resolved_model.agy_model_id.clone(),
+            system_hash,
+            tools_hash,
+            mcp_token.clone(),
+        ));
+        let rx = broker.attach_consumer().await;
+
+        let disable_parallel = matches!(
+            req.tool_choice,
+            Some(ToolChoice::Auto {
+                disable_parallel_tool_use: Some(true)
+            }) | Some(ToolChoice::Any {
+                disable_parallel_tool_use: Some(true)
+            }) | Some(ToolChoice::Tool {
+                disable_parallel_tool_use: Some(true),
+                ..
+            })
+        );
+
+        // Spawn background turn driver that pumps ACP events + MCP tool calls into `broker`.
+        self.spawn_turn_driver(broker.clone(), prompt_blocks, mcp_tool_rx, disable_parallel);
+
+        Ok(ActiveTurnStream {
+            message_id,
+            requested_model: req.model,
+            agy_session_id,
+            session_reused,
+            include_thinking,
+            stop_sequences,
+            max_tokens: req.max_tokens,
+            request_messages: req.messages,
+            rx,
+            broker,
+            acp: self.acp.clone(),
+            store: self.store.clone(),
+            started_at,
+            finished_normally: false,
+            _permit: permit,
+        })
+    }
+
+    async fn prepare_mcp_for_resume(
+        &self,
+        active_tools: &[ToolDefinition],
+        existing_token: Option<&str>,
+        agy_session_id: &str,
+    ) -> (
+        Vec<AcpMcpServerHttp>,
+        Option<String>,
+        Option<mpsc::UnboundedReceiver<IncomingToolCall>>,
+    ) {
+        if active_tools.is_empty() {
+            return (vec![], None, None);
+        }
+        let port = *self.internal_port.lock().await;
+        let (tool_tx, tool_rx) = mpsc::unbounded_channel();
+        let tok = match existing_token {
+            Some(existing) => {
+                self.mcp
+                    .register_with_token(existing, active_tools.to_vec(), tool_tx);
+                existing.to_string()
+            }
+            None => self.mcp.register_session(active_tools.to_vec(), tool_tx),
+        };
+        self.mcp.bind_agy_session(&tok, agy_session_id);
+        let srv_name = format!("agybridge_{}", &tok[..8]);
+        (
+            vec![AcpMcpServerHttp {
+                kind: "http".to_string(),
+                name: srv_name,
+                url: format!("http://127.0.0.1:{port}/_internal/mcp/{tok}"),
+                headers: vec![],
+            }],
+            Some(tok),
+            Some(tool_rx),
+        )
+    }
+
+    async fn touch_open_session(&self, session_id: &str) {
+        const MAX_OPEN_ACP_SESSIONS: usize = 8;
+        let to_evict: Vec<String> = {
+            let mut lru = self.open_session_lru.lock().await;
+            lru.retain(|s| s != session_id);
+            lru.push_back(session_id.to_string());
+            let mut evicted = Vec::new();
+            while lru.len() > MAX_OPEN_ACP_SESSIONS {
+                if let Some(candidate) = lru.front().cloned() {
+                    if self.busy_sessions.contains(&candidate) {
+                        // Don't evict an actively running/parked session
+                        break;
+                    }
+                    lru.pop_front();
+                    evicted.push(candidate);
+                } else {
+                    break;
+                }
+            }
+            evicted
+        };
+        for sid in to_evict {
+            debug!(session_id = %sid, "Evicting oldest idle ACP session to keep agy lean");
+            if let Some((_, tok)) = self.session_mcp_tokens.remove(&sid) {
+                self.mcp.unregister_session(&tok);
+            }
+            self.acp.close_session(&sid).await;
+            self.session_locks.remove(&sid);
+        }
+    }
+
+    fn spawn_turn_driver(
+        self: &Arc<Self>,
+        broker: Arc<TurnBroker>,
+        prompt_blocks: Vec<AcpPromptBlock>,
+        mut mcp_tool_rx: Option<mpsc::UnboundedReceiver<IncomingToolCall>>,
+        disable_parallel_tools: bool,
+    ) {
+        let engine = self.clone();
+        let sid = broker.agy_session_id.clone();
+        self.busy_sessions.insert(sid.clone());
+
+        tokio::spawn(async move {
+            let lock = engine.session_lock(&sid);
+            let _session_guard = lock.lock().await;
+
+            let (acp_ev_tx, mut acp_ev_rx) = mpsc::unbounded_channel::<AcpSessionEvent>();
+            let acp = engine.acp.clone();
+            let sid_prompt = sid.clone();
+            let prompt_fut =
+                tokio::spawn(
+                    async move { acp.prompt(&sid_prompt, prompt_blocks, acp_ev_tx).await },
+                );
+            tokio::pin!(prompt_fut);
+
+            let mut prompt_result: Option<anyhow::Result<crate::acp::protocol::AcpPromptResult>> =
+                None;
+            let mut got_first_thought = false;
+            let mut got_first_text = false;
+
+            loop {
+                tokio::select! {
+                    biased;
+
+                    // 1. Incoming MCP client tool calls (highest priority: suspend turn and hand back to HTTP client!)
+                    maybe_tc = recv_optional(&mut mcp_tool_rx) => {
+                        if let Some(first_tc) = maybe_tc {
+                            let mut batch = vec![first_tc];
+                            if !disable_parallel_tools {
+                                // Brief coalesce window to capture parallel tool calls issued in the same step
+                                let deadline = tokio::time::Instant::now() + Duration::from_millis(120);
+                                while let Ok(Some(next_tc)) = tokio::time::timeout_at(deadline, recv_optional(&mut mcp_tool_rx)).await {
+                                    batch.push(next_tc);
+                                }
+                            }
+                            broker.awaiting_tool_result.store(true, Ordering::SeqCst);
+                            {
+                                let mut acc = broker.acc_tool_uses.lock().await;
+                                acc.extend(batch.clone());
+                            }
+                            for tc in &batch {
+                                engine.parked_turns.insert(tc.id.clone(), broker.clone());
+                            }
+                            broker.emit(TurnStreamItem::ToolCalls(batch)).await;
+                            // Detach current HTTP consumer so the next POST /v1/messages with tool_result attaches cleanly
+                            broker.detach_consumer().await;
+                        } else {
+                            // Channel closed; stop polling it so other select branches aren't starved
+                            mcp_tool_rx = None;
+                        }
+                    }
+
+                    // 2. Streaming ACP chunks (text & thinking)
+                    maybe_ev = acp_ev_rx.recv() => {
+                        match maybe_ev {
+                            Some(AcpSessionEvent::TextChunk(text)) => {
+                                if !text.is_empty() {
+                                    if !got_first_text {
+                                        got_first_text = true;
+                                        info!(session_id = %sid, "ACP first text chunk received");
+                                    }
+                                    broker.acc_text.lock().await.push_str(&text);
+                                    broker.emit(TurnStreamItem::TextDelta(text)).await;
+                                }
+                            }
+                            Some(AcpSessionEvent::ThoughtChunk(thought)) => {
+                                if !thought.is_empty() {
+                                    if !got_first_thought {
+                                        got_first_thought = true;
+                                        info!(session_id = %sid, "ACP first thought chunk received");
+                                    }
+                                    broker.emit(TurnStreamItem::ThinkingDelta(thought)).await;
+                                }
+                            }
+                            Some(AcpSessionEvent::ToolCall {
+                                name,
+                                status,
+                                ..
+                            }) => {
+                                info!(session_id = %sid, tool = %name, status = %status, "ACP internal tool step");
+                            }
+                            Some(AcpSessionEvent::UsageUpdate { .. }) => {}
+                            None => {
+                                // Wait for prompt_fut to resolve
+                                if let Ok(res) = (&mut prompt_fut).await {
+                                    prompt_result = Some(res);
+                                }
+                                break;
+                            }
+                        }
+                    }
+
+                    // 3. ACP prompt completion
+                    join_res = &mut prompt_fut => {
+                        match join_res {
+                            Ok(res) => prompt_result = Some(res),
+                            Err(e) => prompt_result = Some(Err(anyhow::anyhow!("Prompt task panicked: {e}"))),
+                        }
+                        // Drain any remaining buffered events from acp_ev_rx
+                        while let Ok(ev) = acp_ev_rx.try_recv() {
+                            match ev {
+                                AcpSessionEvent::TextChunk(text) if !text.is_empty() => {
+                                    broker.acc_text.lock().await.push_str(&text);
+                                    broker.emit(TurnStreamItem::TextDelta(text)).await;
+                                }
+                                AcpSessionEvent::ThoughtChunk(thought) if !thought.is_empty() => {
+                                    broker.emit(TurnStreamItem::ThinkingDelta(thought)).await;
+                                }
+                                _ => {}
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+
+            broker.completed.store(true, Ordering::SeqCst);
+            broker.awaiting_tool_result.store(false, Ordering::SeqCst);
+            engine.busy_sessions.remove(&sid);
+
+            match prompt_result {
+                Some(Ok(res)) => {
+                    let stop_reason = map_acp_stop_reason(&res.stop_reason);
+                    let usage = map_acp_usage(&res.usage);
+                    broker
+                        .emit(TurnStreamItem::Finished {
+                            stop_reason,
+                            stop_sequence: None,
+                            usage,
+                        })
+                        .await;
+                }
+                Some(Err(e)) => {
+                    broker.emit(TurnStreamItem::Error(map_acp_error(e))).await;
+                }
+                None => {
+                    broker
+                        .emit(TurnStreamItem::Error(ApiError::internal(
+                            "ACP prompt stream ended unexpectedly",
+                        )))
+                        .await;
+                }
+            }
+        });
+    }
+
+    /// Execute a full non-streaming `/v1/messages` turn and assemble the complete `MessagesResponse`.
+    pub async fn run_message_non_streaming(
+        self: &Arc<Self>,
+        req: MessagesRequest,
+    ) -> Result<MessagesResponse, ApiError> {
+        let mut stream = self.start_message_turn(req).await?;
+        let mut thinking_buf = String::new();
+        let mut text_buf = String::new();
+        let mut tool_uses: Vec<IncomingToolCall> = Vec::new();
+        let mut stop_filter = StopSequenceFilter::new(stream.stop_sequences.clone());
+        let mut final_stop_reason = StopReason::EndTurn;
+        let mut final_stop_seq: Option<String> = None;
+        let mut final_usage = Usage::default();
+        let mut emitted_output_tokens = 0u64;
+
+        let timeout_fut = async {
+            while let Some(item) = stream.rx.recv().await {
+                match item {
+                    TurnStreamItem::ThinkingDelta(t) => {
+                        if stream.include_thinking {
+                            thinking_buf.push_str(&t);
+                        }
+                    }
+                    TurnStreamItem::TextDelta(t) => match stop_filter.push(&t) {
+                        StopFilterOutput::Emit(chunk) => {
+                            text_buf.push_str(&chunk);
+                            emitted_output_tokens = estimate_text_tokens(&text_buf);
+                            if emitted_output_tokens >= stream.max_tokens as u64 {
+                                final_stop_reason = StopReason::MaxTokens;
+                                self.acp.cancel_session(&stream.agy_session_id).await;
+                                break;
+                            }
+                        }
+                        StopFilterOutput::Matched { before, sequence } => {
+                            text_buf.push_str(&before);
+                            final_stop_reason = StopReason::StopSequence;
+                            final_stop_seq = Some(sequence);
+                            self.acp.cancel_session(&stream.agy_session_id).await;
+                            break;
+                        }
+                    },
+                    TurnStreamItem::ToolCalls(calls) => {
+                        let tail = stop_filter.flush();
+                        text_buf.push_str(&tail);
+                        tool_uses = calls;
+                        final_stop_reason = StopReason::ToolUse;
+                        break;
+                    }
+                    TurnStreamItem::Finished {
+                        stop_reason,
+                        stop_sequence,
+                        usage,
+                    } => {
+                        let tail = stop_filter.flush();
+                        text_buf.push_str(&tail);
+                        final_stop_reason = stop_reason;
+                        final_stop_seq = stop_sequence;
+                        final_usage = usage;
+                        break;
+                    }
+                    TurnStreamItem::Error(err) => {
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        if let Some(limit) = self.config.request_timeout {
+            tokio::time::timeout(limit, timeout_fut)
+                .await
+                .map_err(|_| ApiError::overloaded("Request timed out waiting for agy"))??;
+        } else {
+            timeout_fut.await?;
+        }
+
+        stream.mark_finished();
+
+        let mut content = Vec::new();
+        if stream.include_thinking && !thinking_buf.is_empty() {
+            content.push(ResponseContentBlock::Thinking {
+                thinking: thinking_buf,
+                signature: format!("agy_sig_{}", &stream.message_id[4..]),
+            });
+        }
+        if !text_buf.is_empty() || tool_uses.is_empty() {
+            content.push(ResponseContentBlock::Text { text: text_buf });
+        }
+        for tc in tool_uses {
+            content.push(ResponseContentBlock::ToolUse {
+                id: tc.id,
+                name: tc.name,
+                input: tc.input,
+            });
+        }
+
+        if final_usage.output_tokens == 0 {
+            final_usage.output_tokens = emitted_output_tokens.max(1);
+        }
+
+        stream
+            .persist_completion(&content, final_stop_reason, &final_usage)
+            .await;
+
+        Ok(MessagesResponse {
+            id: stream.message_id.clone(),
+            kind: "message".to_string(),
+            role: "assistant".to_string(),
+            content,
+            model: stream.requested_model.clone(),
+            stop_reason: Some(final_stop_reason),
+            stop_sequence: final_stop_seq,
+            usage: final_usage,
+        })
+    }
+
+    async fn build_delta_prompt_blocks(
+        &self,
+        delta_msgs: &[Message],
+        tool_choice: Option<&ToolChoice>,
+    ) -> Result<Vec<AcpPromptBlock>, ApiError> {
+        let mut out = Vec::new();
+        for msg in delta_msgs {
+            if msg.role == "assistant" {
+                // Assistant prefill at the end of messages
+                let prefill = blocks_to_plain_text(&msg.content.into_blocks());
+                if !prefill.is_empty() {
+                    out.push(AcpPromptBlock::Text {
+                        text: format!(
+                            "\n[Continue your response seamlessly starting directly after this prefix without repeating it:]\n{prefill}"
+                        ),
+                    });
+                }
+            } else {
+                let converted = self
+                    .convert_content_blocks(&msg.content.into_blocks())
+                    .await?;
+                out.extend(converted);
+            }
+        }
+        if let Some(hint) = tool_choice_hint(tool_choice) {
+            out.push(AcpPromptBlock::Text { text: hint });
+        }
+        if out.is_empty() {
+            out.push(AcpPromptBlock::Text {
+                text: "Continue.".to_string(),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn build_bootstrap_prompt_blocks(
+        &self,
+        messages: &[Message],
+        tool_choice: Option<&ToolChoice>,
+    ) -> Result<Vec<AcpPromptBlock>, ApiError> {
+        // If there is only a single user message, send its blocks directly without any wrapper!
+        if messages.len() == 1 && messages[0].role == "user" {
+            let mut out = self
+                .convert_content_blocks(&messages[0].content.into_blocks())
+                .await?;
+            if let Some(hint) = tool_choice_hint(tool_choice) {
+                out.push(AcpPromptBlock::Text { text: hint });
+            }
+            return Ok(out);
+        }
+
+        // Multi-turn history bootstrap (e.g. first time seeing an existing conversation or after branch)
+        let mut out = Vec::new();
+        let last_idx = messages.len() - 1;
+        let mut transcript = String::from("<conversation_history>\n");
+
+        for (idx, msg) in messages.iter().enumerate() {
+            if idx == last_idx && msg.role == "user" {
+                break;
+            }
+            let role_tag = if msg.role == "assistant" {
+                "assistant"
+            } else {
+                "user"
+            };
+            transcript.push_str(&format!("<turn role=\"{role_tag}\">\n"));
+            for block in msg.content.into_blocks() {
+                match block {
+                    ContentBlock::Text { text, .. } => {
+                        transcript.push_str(&text);
+                        transcript.push('\n');
+                    }
+                    ContentBlock::ToolUse {
+                        id, name, input, ..
+                    } => {
+                        transcript.push_str(&format!("[Tool call {name} (id={id}): {}]\n", input));
+                    }
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                        ..
+                    } => {
+                        let err_tag = if is_error.unwrap_or(false) {
+                            " ERROR"
+                        } else {
+                            ""
+                        };
+                        let body = tool_result_to_text(content.as_ref());
+                        transcript.push_str(&format!(
+                            "[Tool result{err_tag} (id={tool_use_id}): {body}]\n"
+                        ));
+                    }
+                    ContentBlock::Image { .. } => {
+                        transcript.push_str("[Previously attached image]\n");
+                        if let Ok(mut img_blocks) = self.convert_content_blocks(&[block]).await {
+                            out.append(&mut img_blocks);
+                        }
+                    }
+                    ContentBlock::Document { .. } => {
+                        if let Ok(mut doc_blocks) = self.convert_content_blocks(&[block]).await {
+                            out.append(&mut doc_blocks);
+                        }
+                    }
+                    ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {}
+                    ContentBlock::ServerToolUse { name, input, .. } => {
+                        transcript.push_str(&format!("[Server tool {name}: {input}]\n"));
+                    }
+                    ContentBlock::WebSearchToolResult { content, .. } => {
+                        transcript.push_str(&format!("[Web search result: {content}]\n"));
+                    }
+                    ContentBlock::Other => {}
+                }
+            }
+            transcript.push_str("</turn>\n");
+        }
+        transcript.push_str("</conversation_history>\n");
+
+        // Prepend transcript first
+        let mut final_blocks = vec![AcpPromptBlock::Text { text: transcript }];
+        final_blocks.extend(out);
+
+        // Append the final user message (or assistant prefill instruction)
+        let last = &messages[last_idx];
+        if last.role == "user" {
+            let last_converted = self
+                .convert_content_blocks(&last.content.into_blocks())
+                .await?;
+            final_blocks.extend(last_converted);
+        } else {
+            let prefill = blocks_to_plain_text(&last.content.into_blocks());
+            final_blocks.push(AcpPromptBlock::Text {
+                text: format!(
+                    "Continue the assistant's final turn directly after this prefix without repeating it:\n{prefill}"
+                ),
+            });
+        }
+
+        if let Some(hint) = tool_choice_hint(tool_choice) {
+            final_blocks.push(AcpPromptBlock::Text { text: hint });
+        }
+
+        Ok(final_blocks)
+    }
+
+    async fn convert_content_blocks(
+        &self,
+        blocks: &[ContentBlock],
+    ) -> Result<Vec<AcpPromptBlock>, ApiError> {
+        let mut out = Vec::new();
+        for block in blocks {
+            match block {
+                ContentBlock::Text { text, .. } => {
+                    if !text.is_empty() {
+                        out.push(AcpPromptBlock::Text { text: text.clone() });
+                    }
+                }
+                ContentBlock::Image { source, .. } => {
+                    let img = self.convert_image_source(source).await?;
+                    out.push(img);
+                }
+                ContentBlock::Document {
+                    source,
+                    title,
+                    context,
+                    ..
+                } => {
+                    if let Some(meta) = format_doc_meta(title.as_deref(), context.as_deref()) {
+                        out.push(AcpPromptBlock::Text { text: meta });
+                    }
+                    let mut doc_blocks = self
+                        .convert_document_source(source, title.as_deref())
+                        .await?;
+                    out.append(&mut doc_blocks);
+                }
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                    ..
+                } => {
+                    let err_note = if is_error.unwrap_or(false) {
+                        " (error)"
+                    } else {
+                        ""
+                    };
+                    match content {
+                        Some(ToolResultContent::Text(s)) => {
+                            out.push(AcpPromptBlock::Text {
+                                text: format!("[Tool result{err_note} for {tool_use_id}]:\n{s}"),
+                            });
+                        }
+                        Some(ToolResultContent::Blocks(nested)) => {
+                            out.push(AcpPromptBlock::Text {
+                                text: format!("[Tool result{err_note} for {tool_use_id}]:"),
+                            });
+                            let mut sub = Box::pin(self.convert_content_blocks(nested)).await?;
+                            out.append(&mut sub);
+                        }
+                        None => {
+                            out.push(AcpPromptBlock::Text {
+                                text: format!("[Tool result{err_note} for {tool_use_id}: empty]"),
+                            });
+                        }
+                    }
+                }
+                ContentBlock::ToolUse {
+                    id, name, input, ..
+                } => {
+                    out.push(AcpPromptBlock::Text {
+                        text: format!("[Tool call {name} (id={id}): {input}]"),
+                    });
+                }
+                ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {}
+                ContentBlock::ServerToolUse { name, input, .. } => {
+                    out.push(AcpPromptBlock::Text {
+                        text: format!("[Server tool {name}: {input}]"),
+                    });
+                }
+                ContentBlock::WebSearchToolResult { content, .. } => {
+                    out.push(AcpPromptBlock::Text {
+                        text: format!("[Web search result: {content}]"),
+                    });
+                }
+                ContentBlock::Other => {}
+            }
+        }
+        Ok(out)
+    }
+
+    async fn convert_image_source(&self, source: &ImageSource) -> Result<AcpPromptBlock, ApiError> {
+        match source {
+            ImageSource::Base64 { media_type, data } => {
+                validate_image_mime(media_type)?;
+                Ok(AcpPromptBlock::Image {
+                    data: data.trim().to_string(),
+                    mime_type: media_type.clone(),
+                })
+            }
+            ImageSource::Url { url } => {
+                let (bytes, content_type) = self.fetch_remote_media(url, "image/png").await?;
+                let mime = content_type
+                    .split(';')
+                    .next()
+                    .unwrap_or("image/png")
+                    .trim()
+                    .to_string();
+                validate_image_mime(&mime)?;
+                Ok(AcpPromptBlock::Image {
+                    data: BASE64.encode(&bytes),
+                    mime_type: mime,
+                })
+            }
+        }
+    }
+
+    async fn convert_document_source(
+        &self,
+        source: &DocumentSource,
+        title: Option<&str>,
+    ) -> Result<Vec<AcpPromptBlock>, ApiError> {
+        let filename = title
+            .map(|t| t.replace(['/', '\\', ' '], "_"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "document".to_string());
+
+        match source {
+            DocumentSource::Text { media_type, data } => Ok(vec![AcpPromptBlock::Resource {
+                resource: AcpResource::Text {
+                    uri: format!("file:///{filename}.txt"),
+                    mime_type: media_type.clone(),
+                    text: data.clone(),
+                },
+            }]),
+            DocumentSource::Base64 { media_type, data } => {
+                if media_type.starts_with("text/") || media_type == "application/json" {
+                    let decoded = BASE64.decode(data.trim()).map_err(|e| {
+                        ApiError::invalid_request(format!("Invalid base64 document: {e}"))
+                    })?;
+                    let text = String::from_utf8_lossy(&decoded).into_owned();
+                    Ok(vec![AcpPromptBlock::Resource {
+                        resource: AcpResource::Text {
+                            uri: format!("file:///{filename}.txt"),
+                            mime_type: media_type.clone(),
+                            text,
+                        },
+                    }])
+                } else {
+                    let ext = if media_type.contains("pdf") {
+                        "pdf"
+                    } else {
+                        "bin"
+                    };
+                    Ok(vec![AcpPromptBlock::Resource {
+                        resource: AcpResource::Blob {
+                            uri: format!("file:///{filename}.{ext}"),
+                            mime_type: media_type.clone(),
+                            blob: data.trim().to_string(),
+                        },
+                    }])
+                }
+            }
+            DocumentSource::Content { content } => {
+                Box::pin(self.convert_content_blocks(content)).await
+            }
+            DocumentSource::Url { url } => {
+                let (bytes, content_type) = self.fetch_remote_media(url, "application/pdf").await?;
+                let mime = content_type
+                    .split(';')
+                    .next()
+                    .unwrap_or("application/pdf")
+                    .trim()
+                    .to_string();
+                if mime.starts_with("text/") || mime == "application/json" {
+                    Ok(vec![AcpPromptBlock::Resource {
+                        resource: AcpResource::Text {
+                            uri: url.clone(),
+                            mime_type: mime,
+                            text: String::from_utf8_lossy(&bytes).into_owned(),
+                        },
+                    }])
+                } else {
+                    Ok(vec![AcpPromptBlock::Resource {
+                        resource: AcpResource::Blob {
+                            uri: url.clone(),
+                            mime_type: mime,
+                            blob: BASE64.encode(&bytes),
+                        },
+                    }])
+                }
+            }
+        }
+    }
+
+    async fn fetch_remote_media(
+        &self,
+        raw_url: &str,
+        fallback_mime: &str,
+    ) -> Result<(Vec<u8>, String), ApiError> {
+        let parsed = url::Url::parse(raw_url)
+            .map_err(|e| ApiError::invalid_request(format!("Invalid media URL: {e}")))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(ApiError::invalid_request(
+                "Only http/https media URLs are supported",
+            ));
+        }
+
+        let resp =
+            self.http_client.get(parsed).send().await.map_err(|e| {
+                ApiError::invalid_request(format!("Failed to fetch media URL: {e}"))
+            })?;
+        if !resp.status().is_success() {
+            return Err(ApiError::invalid_request(format!(
+                "Media URL returned HTTP {}",
+                resp.status()
+            )));
+        }
+        let mime = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or(fallback_mime)
+            .to_string();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| ApiError::invalid_request(format!("Failed reading media bytes: {e}")))?;
+        if bytes.len() > 20 * 1024 * 1024 {
+            return Err(ApiError::invalid_request(
+                "Remote media exceeds 20MB safety limit",
+            ));
+        }
+        Ok((bytes.to_vec(), mime))
+    }
+
+    async fn convert_tool_result_to_mcp(&self, tr: &ExtractedToolResult) -> McpToolResult {
+        let mut items = Vec::new();
+        match &tr.content {
+            Some(ToolResultContent::Text(s)) => {
+                items.push(json!({ "type": "text", "text": s }));
+            }
+            Some(ToolResultContent::Blocks(blocks)) => {
+                for b in blocks {
+                    match b {
+                        ContentBlock::Text { text, .. } => {
+                            items.push(json!({ "type": "text", "text": text }));
+                        }
+                        ContentBlock::Image {
+                            source: ImageSource::Base64 { media_type, data },
+                            ..
+                        } => {
+                            items.push(json!({
+                                "type": "image",
+                                "data": data,
+                                "mimeType": media_type
+                            }));
+                        }
+                        ContentBlock::Image {
+                            source: ImageSource::Url { url },
+                            ..
+                        } => {
+                            if let Ok((bytes, mime)) =
+                                self.fetch_remote_media(url, "image/png").await
+                            {
+                                items.push(json!({
+                                    "type": "image",
+                                    "data": BASE64.encode(&bytes),
+                                    "mimeType": mime
+                                }));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            None => {}
+        }
+        if items.is_empty() {
+            items.push(json!({ "type": "text", "text": "" }));
+        }
+        McpToolResult {
+            content: items,
+            is_error: tr.is_error,
+        }
+    }
+}
+
+async fn recv_optional<T>(rx: &mut Option<mpsc::UnboundedReceiver<T>>) -> Option<T> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+struct ExtractedToolResult {
+    content: Option<ToolResultContent>,
+    is_error: bool,
+}
+
+fn extract_last_user_tool_results(messages: &[Message]) -> Vec<(String, ExtractedToolResult)> {
+    // Ignore trailing ephemeral `system` reminder messages injected after a user tool_result turn
+    let Some(last) = messages.iter().rev().find(|m| m.role != "system") else {
+        return Vec::new();
+    };
+    if last.role != "user" {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for block in last.content.into_blocks() {
+        if let ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+            ..
+        } = block
+        {
+            out.push((
+                tool_use_id,
+                ExtractedToolResult {
+                    content,
+                    is_error: is_error.unwrap_or(false),
+                },
+            ));
+        }
+    }
+    out
+}
+
+/// Splits incoming Anthropic tools into:
+/// - Client-executed tools (exposed through our internal loopback MCP server)
+/// - Whether Anthropic server-side web tools (`web_search_*` / `web_fetch_*`) were requested
+///   (handled natively by `agy`'s built-in `search_web` / `read_url_content` instead of MCP suspension!).
+fn partition_tools(req: &MessagesRequest) -> (Vec<ToolDefinition>, bool) {
+    if matches!(req.tool_choice, Some(ToolChoice::None {})) {
+        return (Vec::new(), false);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut client_tools = Vec::new();
+    let mut has_server_web = false;
+
+    for mut t in req.tools.clone().unwrap_or_default() {
+        let kind_lower = t.kind.as_deref().unwrap_or("").to_ascii_lowercase();
+        if kind_lower.starts_with("web_search") || kind_lower.starts_with("web_fetch") {
+            has_server_web = true;
+            continue;
+        }
+        if t.name.trim().is_empty() {
+            if let Some(k) = &t.kind {
+                t.name = k.clone();
+            } else {
+                continue;
+            }
+        }
+        if seen.insert(t.name.clone()) {
+            client_tools.push(t);
+        }
+    }
+    (client_tools, has_server_web)
+}
+
+/// Splits system instructions into:
+/// 1) A compact `_meta.antigravity.systemPrompt.append` (< 1.5KB — avoids `agy acp` hangs on huge system prompts
+///    and preserves Antigravity's base KV cache!).
+/// 2) An optional `<system_instructions>` block prepended ONCE to Turn 1's bootstrap prompt when the client's
+///    system prompt is large (e.g. Claude Desktop / Claude Code's 20-40KB system prompt).
+fn build_bridge_system_prompt(
+    user_system: &str,
+    tools: &[ToolDefinition],
+    mcp_server_name: Option<&str>,
+    has_server_web_tools: bool,
+    output_config: Option<&crate::anthropic::types::OutputConfig>,
+    allow_builtin_tools: bool,
+) -> (String, Option<String>) {
+    let mut short_append = Vec::new();
+    let mut inline_parts = Vec::new();
+
+    if has_server_web_tools {
+        short_append.push(
+            "Server-Side Web Search Mode: Use your built-in `search_web` and `read_url_content` tools directly to search the live web and answer accurately with markdown links and source URLs. Do NOT call local filesystem/shell tools.".to_string(),
+        );
+    } else if !allow_builtin_tools {
+        if tools.is_empty() {
+            short_append.push(
+                "API Bridge Mode: Answer directly as a conversational assistant. Do NOT call any built-in local filesystem, shell, browser, or workspace tools.".to_string(),
+            );
+        } else {
+            let srv = mcp_server_name.unwrap_or("client");
+            let names = tools
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            short_append.push(format!(
+                "API Bridge Mode: Do NOT call built-in local filesystem/shell/browser tools (never read workspace or MCP schema files). Answer normal questions directly. Only when a client tool is actually needed, call it directly via MCP server `{srv}` ({names})."
+            ));
+        }
+    }
+
+    if let Some(fmt) = output_config.and_then(|c| c.format.as_ref()) {
+        let fmt_str = format!(
+            "Structured Output Requirement: Return ONLY valid JSON matching this specification:\n{fmt}"
+        );
+        if fmt_str.len() <= 1024 {
+            short_append.push(fmt_str);
+        } else {
+            inline_parts.push(fmt_str);
+        }
+    }
+
+    if !user_system.trim().is_empty() {
+        // Large system prompts (> 1.5KB, e.g., Claude Desktop / Claude Code) hang `agy acp`
+        // if placed in `systemPrompt.append`, AND bust Antigravity's base KV cache.
+        // Passing them inline on Turn 1 is 10x faster and stays KV-cached for Turn 2..N!
+        if user_system.len() <= 1500
+            && short_append.iter().map(|s| s.len()).sum::<usize>() + user_system.len() <= 2000
+        {
+            short_append.push(user_system.to_string());
+        } else {
+            inline_parts.push(format!(
+                "<system_instructions>\n{}\n</system_instructions>\n\nFollow the <system_instructions> above carefully for this entire conversation.",
+                user_system.trim()
+            ));
+        }
+    }
+
+    let append = short_append.join("\n\n");
+    let inline = if inline_parts.is_empty() {
+        None
+    } else {
+        Some(inline_parts.join("\n\n"))
+    };
+    (append, inline)
+}
+
+fn tool_choice_hint(choice: Option<&ToolChoice>) -> Option<String> {
+    match choice {
+        Some(ToolChoice::Any { .. }) => {
+            Some("\n[Instruction: You MUST invoke at least one of the available `client` tools for this turn.]".to_string())
+        }
+        Some(ToolChoice::Tool { name, .. }) => {
+            Some(format!("\n[Instruction: You MUST invoke the `client` tool named `{name}` for this turn.]"))
+        }
+        _ => None,
+    }
+}
+
+fn format_doc_meta(title: Option<&str>, context: Option<&str>) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(t) = title {
+        parts.push(format!("Document title: {t}"));
+    }
+    if let Some(c) = context {
+        parts.push(format!("Document context: {c}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+fn validate_image_mime(mime: &str) -> Result<(), ApiError> {
+    let lower = mime.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
+    ) {
+        Ok(())
+    } else {
+        Err(ApiError::invalid_request(format!(
+            "Unsupported image media_type `{mime}` (expected png, jpeg, webp, or gif)"
+        )))
+    }
+}
+
+fn blocks_to_plain_text(blocks: &[ContentBlock]) -> String {
+    blocks
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn tool_result_to_text(content: Option<&ToolResultContent>) -> String {
+    match content {
+        Some(ToolResultContent::Text(s)) => s.clone(),
+        Some(ToolResultContent::Blocks(bs)) => blocks_to_plain_text(bs),
+        None => String::new(),
+    }
+}
+
+/// Find the index where the trailing new user turn (plus optional trailing assistant prefill) begins.
+pub fn find_delta_split_index(messages: &[Message]) -> usize {
+    if messages.is_empty() {
+        return 0;
+    }
+    let mut idx = messages.len() - 1;
+    // If client ends with an assistant prefill, include both the preceding user turn and the prefill in the delta
+    if messages[idx].role == "assistant" && idx > 0 {
+        idx -= 1;
+    }
+    // Include consecutive trailing user/system messages in the delta
+    while idx > 0 && matches!(messages[idx - 1].role.as_str(), "user" | "system") {
+        idx -= 1;
+    }
+    idx
+}
+
+/// Strip volatile `<system-reminder>...</system-reminder>` blocks injected by Claude Code /
+/// Claude Desktop so dynamic timestamps or file-watch reminders don't break session prefix reuse.
+fn strip_system_reminders(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("<system-reminder>") {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + "<system-reminder>".len()..];
+        if let Some(end) = after_start.find("</system-reminder>") {
+            rest = &after_start[end + "</system-reminder>".len()..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn compute_system_hash(
+    system_text: &str,
+    output_config: Option<&crate::anthropic::types::OutputConfig>,
+) -> String {
+    let cleaned = strip_system_reminders(system_text);
+    let mut h = Sha256::new();
+    h.update(b"sys:v2:");
+    h.update(cleaned.trim().as_bytes());
+    if let Some(fmt) = output_config.and_then(|c| c.format.as_ref()) {
+        h.update(b":fmt:");
+        h.update(fmt.to_string().as_bytes());
+    }
+    hex::encode(h.finalize())
+}
+
+pub fn compute_tools_hash(tools: &[ToolDefinition]) -> String {
+    let mut h = Sha256::new();
+    h.update(b"tools:v1:");
+    for t in tools {
+        h.update(t.name.as_bytes());
+        h.update(b"|");
+        if let Some(d) = &t.description {
+            h.update(d.as_bytes());
+        }
+        h.update(b"|");
+        h.update(t.effective_input_schema().to_string().as_bytes());
+        h.update(b"\n");
+    }
+    hex::encode(h.finalize())
+}
+
+/// Compute a canonical rolling hash over `system_hash` + `messages`.
+/// Strips `cache_control`, `thinking` blocks, ephemeral `"system"` reminder messages,
+/// `<system-reminder>` tags, and normalizes concatenated text blocks so Claude Desktop /
+/// Claude Code follow-up turns reliably hit the warm ACP session!
+pub fn compute_messages_hash(system_hash: &str, messages: &[Message]) -> String {
+    let mut h = Sha256::new();
+    h.update(b"msgs:v2:");
+    h.update(system_hash.as_bytes());
+
+    for msg in messages {
+        if msg.role == "system" {
+            continue;
+        }
+        h.update(b"\x1e");
+        h.update(msg.role.as_bytes());
+        h.update(b"\x1f");
+
+        let mut merged_text = String::new();
+        for block in msg.content.into_blocks() {
+            match block {
+                ContentBlock::Text { text, .. } => {
+                    let cleaned = strip_system_reminders(&text);
+                    let trimmed = cleaned.trim();
+                    if !trimmed.is_empty() {
+                        if !merged_text.is_empty() {
+                            merged_text.push('\n');
+                        }
+                        merged_text.push_str(trimmed);
+                    }
+                }
+                ContentBlock::Image {
+                    source: ImageSource::Base64 { media_type, data },
+                    ..
+                } => {
+                    h.update(b"IB:");
+                    h.update(media_type.as_bytes());
+                    h.update(b":");
+                    let mut ih = Sha256::new();
+                    ih.update(data.as_bytes());
+                    h.update(ih.finalize());
+                    h.update(b"\x1d");
+                }
+                ContentBlock::Image {
+                    source: ImageSource::Url { url },
+                    ..
+                } => {
+                    h.update(b"IU:");
+                    h.update(url.as_bytes());
+                    h.update(b"\x1d");
+                }
+                ContentBlock::Document { source, title, .. } => {
+                    h.update(b"D:");
+                    if let Some(t) = title {
+                        h.update(t.as_bytes());
+                    }
+                    h.update(
+                        serde_json::to_string(&source)
+                            .unwrap_or_default()
+                            .as_bytes(),
+                    );
+                    h.update(b"\x1d");
+                }
+                ContentBlock::ToolUse {
+                    id, name, input, ..
+                } => {
+                    h.update(b"TU:");
+                    h.update(id.as_bytes());
+                    h.update(b":");
+                    h.update(name.as_bytes());
+                    h.update(b":");
+                    h.update(input.to_string().as_bytes());
+                    h.update(b"\x1d");
+                }
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                    ..
+                } => {
+                    h.update(b"TR:");
+                    h.update(tool_use_id.as_bytes());
+                    h.update(if is_error.unwrap_or(false) {
+                        b":1:"
+                    } else {
+                        b":0:"
+                    });
+                    let cleaned = strip_system_reminders(&tool_result_to_text(content.as_ref()));
+                    h.update(cleaned.trim().as_bytes());
+                    h.update(b"\x1d");
+                }
+                ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {}
+                _ => {}
+            }
+        }
+        if !merged_text.is_empty() {
+            h.update(b"T:");
+            h.update(merged_text.as_bytes());
+            h.update(b"\x1d");
+        }
+    }
+
+    hex::encode(h.finalize())
+}
+
+fn map_acp_stop_reason(reason: &str) -> StopReason {
+    match reason {
+        "max_tokens" | "length" => StopReason::MaxTokens,
+        "stop_sequence" => StopReason::StopSequence,
+        "refusal" => StopReason::Refusal,
+        _ => StopReason::EndTurn,
+    }
+}
+
+fn map_acp_usage(u: &AcpUsage) -> Usage {
+    Usage {
+        input_tokens: u.input_tokens,
+        output_tokens: u.output_tokens,
+        cache_creation_input_tokens: if u.cached_write_tokens > 0 {
+            Some(u.cached_write_tokens)
+        } else {
+            None
+        },
+        cache_read_input_tokens: if u.cached_read_tokens > 0 {
+            Some(u.cached_read_tokens)
+        } else {
+            None
+        },
+    }
+}
+
+fn map_acp_error(err: anyhow::Error) -> ApiError {
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("authentication required")
+        || lower.contains("-32000")
+        || lower.contains("unauthorized")
+    {
+        ApiError::authentication(format!(
+            "Antigravity CLI is not authenticated. Run `agy` or `agy acp --login` (or set GEMINI_API_KEY). Detail: {msg}"
+        ))
+    } else if lower.contains("rate limit") || lower.contains("quota") || lower.contains("429") {
+        ApiError::rate_limit(msg)
+    } else if lower.contains("timed out") || lower.contains("terminated") {
+        ApiError::overloaded(msg)
+    } else {
+        ApiError::internal(msg)
+    }
+}
+
+// ============================================================================
+// Real-time UTF-8 safe StopSequenceFilter
+// ============================================================================
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum StopFilterOutput {
+    Emit(String),
+    Matched { before: String, sequence: String },
+}
+
+pub struct StopSequenceFilter {
+    sequences: Vec<String>,
+    max_len: usize,
+    pending: String,
+}
+
+impl StopSequenceFilter {
+    pub fn new(sequences: Vec<String>) -> Self {
+        let sequences: Vec<String> = sequences.into_iter().filter(|s| !s.is_empty()).collect();
+        let max_len = sequences.iter().map(|s| s.len()).max().unwrap_or(0);
+        Self {
+            sequences,
+            max_len,
+            pending: String::new(),
+        }
+    }
+
+    pub fn push(&mut self, chunk: &str) -> StopFilterOutput {
+        if self.sequences.is_empty() {
+            return StopFilterOutput::Emit(chunk.to_string());
+        }
+        self.pending.push_str(chunk);
+
+        // Find the earliest match among all stop sequences
+        let mut earliest: Option<(usize, String)> = None;
+        for seq in &self.sequences {
+            if let Some(pos) = self.pending.find(seq.as_str()) {
+                match &earliest {
+                    Some((best_pos, _)) if pos >= *best_pos => {}
+                    _ => earliest = Some((pos, seq.clone())),
+                }
+            }
+        }
+
+        if let Some((pos, seq)) = earliest {
+            let before = self.pending[..pos].to_string();
+            self.pending.clear();
+            return StopFilterOutput::Matched {
+                before,
+                sequence: seq,
+            };
+        }
+
+        // Keep at most `max_len - 1` trailing bytes (aligned to UTF-8 char boundary)
+        let keep = self.max_len.saturating_sub(1);
+        if self.pending.len() > keep {
+            let mut split_at = self.pending.len() - keep;
+            while split_at > 0 && !self.pending.is_char_boundary(split_at) {
+                split_at -= 1;
+            }
+            let emit = self.pending[..split_at].to_string();
+            self.pending = self.pending[split_at..].to_string();
+            StopFilterOutput::Emit(emit)
+        } else {
+            StopFilterOutput::Emit(String::new())
+        }
+    }
+
+    pub fn flush(&mut self) -> String {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// Helper alias used for mapping custom parameters in tests.
+pub type BridgeMetaMap = HashMap<String, Value>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_sequence_filter_catches_split_utf8_chunks() {
+        let mut f = StopSequenceFilter::new(vec!["\nSTOP!".into(), "КОНЕЦ".into()]);
+        let mut emitted = String::new();
+        for chunk in ["Hello ", "world\nST", "OP! trailing"] {
+            match f.push(chunk) {
+                StopFilterOutput::Emit(s) => emitted.push_str(&s),
+                StopFilterOutput::Matched { before, sequence } => {
+                    emitted.push_str(&before);
+                    assert_eq!(emitted, "Hello world");
+                    assert_eq!(sequence, "\nSTOP!");
+                    break;
+                }
+            }
+        }
+        assert_eq!(emitted, "Hello world");
+
+        let mut f2 = StopSequenceFilter::new(vec!["КОНЕЦ".into()]);
+        let mut emitted2 = String::new();
+        for chunk in ["Привет КОН", "ЕЦ тут"] {
+            match f2.push(chunk) {
+                StopFilterOutput::Emit(s) => emitted2.push_str(&s),
+                StopFilterOutput::Matched { before, sequence } => {
+                    emitted2.push_str(&before);
+                    assert_eq!(emitted2, "Привет ");
+                    assert_eq!(sequence, "КОНЕЦ");
+                    break;
+                }
+            }
+        }
+        assert_eq!(emitted2, "Привет ");
+    }
+
+    #[test]
+    fn prefix_hash_ignores_cache_control_and_assistant_whitespace() {
+        let sys = compute_system_hash("Be concise", None);
+        let m1 = vec![
+            Message {
+                role: "user".into(),
+                content: MessageContent::Text("Hi".into()),
+            },
+            Message {
+                role: "assistant".into(),
+                content: MessageContent::Text("Hello!\n".into()),
+            },
+        ];
+        let m2 = vec![
+            Message {
+                role: "user".into(),
+                content: MessageContent::Blocks(vec![ContentBlock::Text {
+                    text: "Hi".into(),
+                    cache_control: Some(json!({"type": "ephemeral"})),
+                }]),
+            },
+            Message {
+                role: "assistant".into(),
+                content: MessageContent::Text("Hello!".into()),
+            },
+        ];
+        assert_eq!(
+            compute_messages_hash(&sys, &m1),
+            compute_messages_hash(&sys, &m2)
+        );
+    }
+
+    #[test]
+    fn prefix_hash_ignores_system_reminders_and_ephemeral_system_turns() {
+        let sys1 = compute_system_hash("Prompt <system-reminder>t=1</system-reminder>", None);
+        let sys2 = compute_system_hash("Prompt <system-reminder>t=2</system-reminder>", None);
+        assert_eq!(sys1, sys2);
+
+        let m1 = vec![
+            Message {
+                role: "user".into(),
+                content: MessageContent::Text("Hi <system-reminder>foo</system-reminder>".into()),
+            },
+            Message {
+                role: "system".into(),
+                content: MessageContent::Text("ephemeral reminder 1".into()),
+            },
+            Message {
+                role: "assistant".into(),
+                content: MessageContent::Text("Hello!".into()),
+            },
+        ];
+        let m2 = vec![
+            Message {
+                role: "user".into(),
+                content: MessageContent::Blocks(vec![
+                    ContentBlock::Text {
+                        text: "Hi".into(),
+                        cache_control: None,
+                    },
+                    ContentBlock::Text {
+                        text: "<system-reminder>bar</system-reminder>".into(),
+                        cache_control: None,
+                    },
+                ]),
+            },
+            Message {
+                role: "system".into(),
+                content: MessageContent::Text("ephemeral reminder 2".into()),
+            },
+            Message {
+                role: "assistant".into(),
+                content: MessageContent::Text("Hello!\n".into()),
+            },
+        ];
+        assert_eq!(
+            compute_messages_hash(&sys1, &m1),
+            compute_messages_hash(&sys2, &m2)
+        );
+    }
+
+    #[test]
+    fn partition_tools_separates_server_web_search_from_client_tools() {
+        let req = MessagesRequest {
+            model: "claude-sonnet-5-5".into(),
+            messages: vec![Message {
+                role: "user".into(),
+                content: MessageContent::Text("search rust 1.98".into()),
+            }],
+            max_tokens: 1024,
+            system: None,
+            stream: Some(true),
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            stop_sequences: None,
+            metadata: None,
+            thinking: None,
+            tools: Some(vec![
+                ToolDefinition {
+                    name: "web_search".into(),
+                    description: None,
+                    input_schema: None,
+                    kind: Some("web_search_20250305".into()),
+                    cache_control: None,
+                },
+                ToolDefinition {
+                    name: "Read".into(),
+                    description: Some("Read file".into()),
+                    input_schema: Some(json!({"type": "object"})),
+                    kind: None,
+                    cache_control: None,
+                },
+            ]),
+            tool_choice: None,
+            output_config: None,
+            service_tier: None,
+        };
+
+        let (client_tools, has_server_web) = partition_tools(&req);
+        assert!(has_server_web);
+        assert_eq!(client_tools.len(), 1);
+        assert_eq!(client_tools[0].name, "Read");
+    }
+
+    #[test]
+    fn extract_last_user_tool_results_ignores_trailing_system_reminder() {
+        let msgs = vec![
+            Message {
+                role: "user".into(),
+                content: MessageContent::Text("run bash".into()),
+            },
+            Message {
+                role: "assistant".into(),
+                content: MessageContent::Blocks(vec![ContentBlock::ToolUse {
+                    id: "toolu_123".into(),
+                    name: "Bash".into(),
+                    input: json!({"command": "uname"}),
+                    cache_control: None,
+                }]),
+            },
+            Message {
+                role: "user".into(),
+                content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                    tool_use_id: "toolu_123".into(),
+                    content: Some(ToolResultContent::Text("Darwin".into())),
+                    is_error: Some(false),
+                    cache_control: None,
+                }]),
+            },
+            Message {
+                role: "system".into(),
+                content: MessageContent::Text("reminder".into()),
+            },
+        ];
+
+        let results = extract_last_user_tool_results(&msgs);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, "toolu_123");
+    }
+}

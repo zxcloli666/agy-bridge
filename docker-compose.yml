@@ -1,0 +1,33 @@
+services:
+  agy-bridge:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ghcr.io/zxcloli666/agy-bridge:latest
+    container_name: agy-bridge
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      AGY_BRIDGE_HOST: "0.0.0.0"
+      AGY_BRIDGE_PORT: "8080"
+      AGY_BRIDGE_DATA_DIR: "/data"
+      AGY_BRIDGE_APP_DATA_DIR: "${AGY_BRIDGE_APP_DATA_DIR:-agy-bridge}"
+      AGY_BRIDGE_DEFAULT_MODEL: "${AGY_BRIDGE_DEFAULT_MODEL:-claude-sonnet-5-5-medium}"
+      AGY_BRIDGE_API_KEY: "${AGY_BRIDGE_API_KEY:-}"
+      AGY_BRIDGE_MODEL_MAP: "${AGY_BRIDGE_MODEL_MAP:-}"
+      AGY_BRIDGE_ALL_MODELS: "${AGY_BRIDGE_ALL_MODELS:-false}"
+      AGY_BRIDGE_ALLOW_BUILTIN_TOOLS: "${AGY_BRIDGE_ALLOW_BUILTIN_TOOLS:-false}"
+      AGY_BRIDGE_SESSION_IDLE_SECS: "${AGY_BRIDGE_SESSION_IDLE_SECS:-1800}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      RUST_LOG: "${RUST_LOG:-info,agy_bridge=info}"
+    volumes:
+      # Persistent SQLite history, session prefix cache, and isolated workspace
+      - agy_bridge_data:/data
+      # Mount your host Antigravity credentials (~/.gemini) and Linux `agy` binary if installed on host
+      - ${HOME}/.gemini:/home/agy/.gemini
+      # On Linux hosts with `agy` in ~/.local/bin/agy, uncomment to mount the binary directly:
+      # - ${HOME}/.local/bin/agy:/home/agy/.local/bin/agy:ro
+
+volumes:
+  agy_bridge_data:
