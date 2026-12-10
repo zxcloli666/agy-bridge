@@ -10,7 +10,6 @@ repository = "https://github.com/zxcloli666/agy-bridge"
 [dependencies]
 axum = { version = "0.8", features = ["json", "macros"] }
 tokio = { version = "1", features = ["full"] }
-tokio-stream = { version = "0.1", features = ["sync"] }
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -26,7 +25,6 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 dashmap = "6"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
-thiserror = "2"
 anyhow = "1"
 async-stream = "0.3"
 bytes = "1"

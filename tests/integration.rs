@@ -15,23 +15,34 @@ use agy_bridge::server::build_router;
 use agy_bridge::store::Store;
 
 fn mock_acp_binary() -> PathBuf {
-    // Build or locate examples/mock_acp
-    let mut path = std::env::current_exe().unwrap();
-    // current_exe is target/debug/deps/integration-<hash>
-    path.pop(); // deps
-    path.pop(); // debug
-    path.push("examples");
-    path.push(if cfg!(windows) {
+    let bin_name = if cfg!(windows) {
         "mock_acp.exe"
     } else {
         "mock_acp"
-    });
+    };
+
+    // Walk up from current_exe() — handles both classic `target/debug/deps/...`
+    // and newer Cargo build-dir layouts like `target/debug/build/<pkg>/<hash>/out/...`
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1) {
+            let candidate = ancestor.join("examples").join(bin_name);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+
+    // Fallback to CARGO_TARGET_DIR or <CARGO_MANIFEST_DIR>/target
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
+    let fallback = target_dir.join("debug").join("examples").join(bin_name);
     assert!(
-        path.exists(),
+        fallback.exists(),
         "mock_acp example binary not found at {}. Run `cargo build --example mock_acp` first.",
-        path.display()
+        fallback.display()
     );
-    path
+    fallback
 }
 
 struct TestServer {
