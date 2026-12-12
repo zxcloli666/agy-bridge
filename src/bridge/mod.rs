@@ -370,18 +370,24 @@ impl BridgeEngine {
         let stop_sequences = req.stop_sequences.clone().unwrap_or_default();
 
         // 1. Check if this request is delivering `tool_result` for a suspended MCP turn!
-        let incoming_tool_results = extract_last_user_tool_results(&req.messages);
-        if !incoming_tool_results.is_empty() {
+        //    Also capture any user interjection text/images sent alongside or right after
+        //    the `tool_result` (e.g. mid-turn user messages queued in Claude Desktop) so
+        //    they are NEVER silently dropped!
+        let extracted = extract_trailing_tool_results(&req.messages);
+        if !extracted.tool_results.is_empty() {
             let mut matched_broker: Option<Arc<TurnBroker>> = None;
-            for (tid, _) in &incoming_tool_results {
+            for (tid, _) in &extracted.tool_results {
                 if let Some((_, broker)) = self.parked_turns.remove(tid) {
                     matched_broker = Some(broker);
                 }
             }
             if let Some(broker) = matched_broker {
+                let has_interjection = !extracted.interjection_texts.is_empty()
+                    || !extracted.interjection_images.is_empty();
                 info!(
                     session_id = %broker.agy_session_id,
-                    tool_results = incoming_tool_results.len(),
+                    tool_results = extracted.tool_results.len(),
+                    has_interjection,
                     "Resuming suspended ACP turn with client tool_result(s)"
                 );
                 // If client dynamically loaded more tools (e.g. via ToolSearch), update tools_hash & MCP registry
@@ -395,8 +401,47 @@ impl BridgeEngine {
                 broker.awaiting_tool_result.store(false, Ordering::SeqCst);
                 let rx = broker.attach_consumer().await;
 
-                for (tid, result) in incoming_tool_results {
-                    let mcp_res = self.convert_tool_result_to_mcp(&result).await;
+                let last_idx = extracted.tool_results.len() - 1;
+                for (idx, (tid, result)) in extracted.tool_results.into_iter().enumerate() {
+                    let mut mcp_res = self.convert_tool_result_to_mcp(&result).await;
+                    if idx == last_idx && has_interjection {
+                        if !extracted.interjection_texts.is_empty() {
+                            let combined = extracted.interjection_texts.join("\n\n");
+                            info!(
+                                session_id = %broker.agy_session_id,
+                                interjection_bytes = combined.len(),
+                                "Delivering mid-turn user message alongside MCP tool_result"
+                            );
+                            mcp_res.content.push(json!({
+                                "type": "text",
+                                "text": format!(
+                                    "\n\n<user_message_during_tool_execution>\nThe user sent the following message while this tool was running. Read it carefully and prioritize addressing or following it immediately:\n{combined}\n</user_message_during_tool_execution>"
+                                )
+                            }));
+                        }
+                        for img in &extracted.interjection_images {
+                            match img {
+                                ImageSource::Base64 { media_type, data } => {
+                                    mcp_res.content.push(json!({
+                                        "type": "image",
+                                        "data": data,
+                                        "mimeType": media_type
+                                    }));
+                                }
+                                ImageSource::Url { url } => {
+                                    if let Ok((bytes, mime)) =
+                                        self.fetch_remote_media(url, "image/png").await
+                                    {
+                                        mcp_res.content.push(json!({
+                                            "type": "image",
+                                            "data": BASE64.encode(&bytes),
+                                            "mimeType": mime
+                                        }));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     self.mcp.resolve_tool_call(&tid, mcp_res);
                 }
 
@@ -829,7 +874,23 @@ impl BridgeEngine {
                                 status,
                                 ..
                             }) => {
-                                info!(session_id = %sid, tool = %name, status = %status, "ACP internal tool step");
+                                if name != "call_mcp_tool" {
+                                    warn!(
+                                        session_id = %sid,
+                                        tool = %name,
+                                        status = %status,
+                                        "ACP invoked non-MCP built-in tool"
+                                    );
+                                    if status == "in_progress" {
+                                        broker
+                                            .emit(TurnStreamItem::ThinkingDelta(format!(
+                                                "\n[Internal tool: {name}]\n"
+                                            )))
+                                            .await;
+                                    }
+                                } else {
+                                    info!(session_id = %sid, tool = %name, status = %status, "ACP internal tool step");
+                                }
                             }
                             Some(AcpSessionEvent::UsageUpdate { used, .. }) => {
                                 if used > 0 {
@@ -1500,30 +1561,59 @@ struct ExtractedToolResult {
     is_error: bool,
 }
 
-fn extract_last_user_tool_results(messages: &[Message]) -> Vec<(String, ExtractedToolResult)> {
-    // Ignore trailing ephemeral `system` reminder messages injected after a user tool_result turn
-    let Some(last) = messages.iter().rev().find(|m| m.role != "system") else {
-        return Vec::new();
+struct ExtractedTrailingToolTurn {
+    tool_results: Vec<(String, ExtractedToolResult)>,
+    interjection_texts: Vec<String>,
+    interjection_images: Vec<ImageSource>,
+}
+
+/// Scans all trailing non-assistant turns (starting from `find_delta_split_index`) so we capture:
+/// 1) Every `tool_result` block belonging to the suspended MCP turn, AND
+/// 2) Any real user text/image interjection sent alongside or immediately after the `tool_result`
+///    (e.g. a queued follow-up message typed in Claude Desktop while a tool was running).
+fn extract_trailing_tool_results(messages: &[Message]) -> ExtractedTrailingToolTurn {
+    let mut out = ExtractedTrailingToolTurn {
+        tool_results: Vec::new(),
+        interjection_texts: Vec::new(),
+        interjection_images: Vec::new(),
     };
-    if last.role != "user" {
-        return Vec::new();
+    if messages.is_empty() {
+        return out;
     }
-    let mut out = Vec::new();
-    for block in last.content.into_blocks() {
-        if let ContentBlock::ToolResult {
-            tool_use_id,
-            content,
-            is_error,
-            ..
-        } = block
-        {
-            out.push((
-                tool_use_id,
-                ExtractedToolResult {
+    let split_idx = find_delta_split_index(messages);
+    for msg in &messages[split_idx..] {
+        if msg.role != "user" {
+            continue;
+        }
+        for block in msg.content.into_blocks() {
+            match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
                     content,
-                    is_error: is_error.unwrap_or(false),
-                },
-            ));
+                    is_error,
+                    ..
+                } => {
+                    out.tool_results.push((
+                        tool_use_id,
+                        ExtractedToolResult {
+                            content,
+                            is_error: is_error.unwrap_or(false),
+                        },
+                    ));
+                }
+                ContentBlock::Text { text, .. } => {
+                    // Strip routine volatile `<system-reminder>` wrappers; keep genuine user messages!
+                    let cleaned = strip_system_reminders(&text);
+                    let trimmed = cleaned.trim();
+                    if !trimmed.is_empty() {
+                        out.interjection_texts.push(trimmed.to_string());
+                    }
+                }
+                ContentBlock::Image { source, .. } => {
+                    out.interjection_images.push(source);
+                }
+                _ => {}
+            }
         }
     }
     out
@@ -1689,7 +1779,7 @@ fn build_bridge_system_prompt(
     } else if !allow_builtin_tools {
         if tools.is_empty() {
             short_append.push(
-                "API Bridge Mode: Answer directly as a conversational assistant. Do NOT call any built-in local filesystem, shell, browser, or workspace tools.".to_string(),
+                "API Bridge Mode: Answer directly as a conversational assistant following `<system_instructions>`. NEVER call any built-in Antigravity tools (no read_file, write_file, edit_file, run_command, list_dir, find_by_name, grep_search, search_web, read_url_content, invoke_subagent, run_workflow, swarm, update_steps, schedule, or ask_question).".to_string(),
             );
         } else {
             let srv = mcp_server_name.unwrap_or("client");
@@ -1699,7 +1789,7 @@ fn build_bridge_system_prompt(
                 .collect::<Vec<_>>()
                 .join(", ");
             short_append.push(format!(
-                "API Bridge Mode: Do NOT call built-in local filesystem/shell/browser tools (never read workspace or MCP schema files). Answer normal questions directly. Only when a client tool is actually needed, call it directly via MCP server `{srv}` ({names})."
+                "API Bridge Mode: Follow `<system_instructions>` as your primary persona. NEVER call any built-in Antigravity tools (no read_file, write_file, edit_file, run_command, list_dir, find_by_name, grep_search, search_web, read_url_content, invoke_subagent, run_workflow, swarm, update_steps, schedule, or ask_question). Only call client tools via MCP server `{srv}` ({names}). Before starting a new step or batch of tool calls, emit a brief 1-sentence progress update in the user's language so the user sees live progress instead of silent thinking. When the user asks a direct question that needs no tools, answer immediately in plain text."
             ));
         }
     }
@@ -2697,9 +2787,84 @@ mod tests {
             },
         ];
 
-        let results = extract_last_user_tool_results(&msgs);
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].0, "toolu_123");
+        let extracted = extract_trailing_tool_results(&msgs);
+        assert_eq!(extracted.tool_results.len(), 1);
+        assert_eq!(extracted.tool_results[0].0, "toolu_123");
+        assert!(extracted.interjection_texts.is_empty());
+    }
+
+    #[test]
+    fn extract_trailing_tool_results_preserves_mid_turn_user_interjections() {
+        // Case 1: Inline user text alongside tool_result (plus a volatile system reminder)
+        let msgs_inline = vec![
+            Message {
+                role: "assistant".into(),
+                content: MessageContent::Blocks(vec![ContentBlock::ToolUse {
+                    id: "toolu_1".into(),
+                    name: "Bash".into(),
+                    input: json!({"command": "cargo test"}),
+                    cache_control: None,
+                }]),
+            },
+            Message {
+                role: "user".into(),
+                content: MessageContent::Blocks(vec![
+                    ContentBlock::ToolResult {
+                        tool_use_id: "toolu_1".into(),
+                        content: Some(ToolResultContent::Text("ok".into())),
+                        is_error: Some(false),
+                        cache_control: None,
+                    },
+                    ContentBlock::Text {
+                        text: "<system-reminder>routine</system-reminder>".into(),
+                        cache_control: None,
+                    },
+                    ContentBlock::Text {
+                        text: "стой, сначала почини макос флейки!".into(),
+                        cache_control: None,
+                    },
+                ]),
+            },
+        ];
+        let res1 = extract_trailing_tool_results(&msgs_inline);
+        assert_eq!(res1.tool_results.len(), 1);
+        assert_eq!(
+            res1.interjection_texts,
+            vec!["стой, сначала почини макос флейки!".to_string()]
+        );
+
+        // Case 2: Separate consecutive user message queued right after tool_result
+        let msgs_queued = vec![
+            Message {
+                role: "assistant".into(),
+                content: MessageContent::Blocks(vec![ContentBlock::ToolUse {
+                    id: "toolu_2".into(),
+                    name: "Read".into(),
+                    input: json!({"file_path": "a.rs"}),
+                    cache_control: None,
+                }]),
+            },
+            Message {
+                role: "user".into(),
+                content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                    tool_use_id: "toolu_2".into(),
+                    content: Some(ToolResultContent::Text("fn main() {}".into())),
+                    is_error: Some(false),
+                    cache_control: None,
+                }]),
+            },
+            Message {
+                role: "user".into(),
+                content: MessageContent::Text("также баги 31-39 бери в работу".into()),
+            },
+        ];
+        let res2 = extract_trailing_tool_results(&msgs_queued);
+        assert_eq!(res2.tool_results.len(), 1);
+        assert_eq!(res2.tool_results[0].0, "toolu_2");
+        assert_eq!(
+            res2.interjection_texts,
+            vec!["также баги 31-39 бери в работу".to_string()]
+        );
     }
 
     #[test]

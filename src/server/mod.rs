@@ -214,6 +214,7 @@ async fn post_messages(
         sys_bytes = sys_bytes,
         tools = req.tools.as_ref().map(|t| t.len()).unwrap_or(0),
         thinking = ?req.thinking,
+        effort = ?req.output_config.as_ref().and_then(|c| c.effort.as_deref()),
         max_tokens = req.max_tokens,
         "POST /v1/messages"
     );
