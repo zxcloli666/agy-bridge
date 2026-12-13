@@ -1903,8 +1903,21 @@ fn build_bridge_system_prompt(
             } else {
                 " Before the very first tool call on a new user task, emit one brief natural acknowledgment sentence in the user's language confirming what you are about to do so the user knows you started. If the user sends a message mid-task, acknowledge it in one brief sentence before calling further tools (or answer immediately if no tools are needed). After that, do NOT narrate routine or individual tool calls — only emit a brief 1-sentence update at a major milestone or blocker. When the user asks a direct question that needs no tools, answer immediately in plain text."
             };
+            let agent_tool_name = tools
+                .iter()
+                .find(|t| matches!(t.name.as_str(), "Agent" | "Task"))
+                .map(|t| t.name.as_str());
+            let orchestrator_rule = if is_structured_json {
+                String::new()
+            } else if let Some(agent_tool) = agent_tool_name {
+                format!(
+                    " Act as an orchestrator by default: proactively delegate multi-file codebase exploration, context/log gathering, test/CI verification, code reviews, and independent subtasks to subagents via MCP tool `{agent_tool}` (running independent `{agent_tool}` calls in parallel) so your main context stays lean and fast; handle trivial 1-2 step lookups directly."
+                )
+            } else {
+                String::new()
+            };
             short_append.push(format!(
-                "API Bridge Mode: Follow `<system_instructions>` as your primary persona. NEVER call any built-in Antigravity tools (no read_file, write_file, edit_file, run_command, list_dir, find_by_name, grep_search, search_web, read_url_content, invoke_subagent, run_workflow, swarm, update_steps, schedule, or ask_question). Only call client tools via MCP server `{srv}` ({names}).{pacing_rule}"
+                "API Bridge Mode: Follow `<system_instructions>` as your primary persona. NEVER call any built-in Antigravity tools (no read_file, write_file, edit_file, run_command, list_dir, find_by_name, grep_search, search_web, read_url_content, invoke_subagent, run_workflow, swarm, update_steps, schedule, or ask_question). Only call client tools via MCP server `{srv}` ({names}).{pacing_rule}{orchestrator_rule}"
             ));
         }
     }
@@ -3221,5 +3234,41 @@ mod tests {
             compute_system_hash(interactive, None),
             compute_system_hash(cron, None)
         );
+    }
+
+    #[test]
+    fn bridge_system_prompt_enables_orchestrator_rule_only_when_agent_tool_present() {
+        let mk_tool = |name: &str| ToolDefinition {
+            kind: None,
+            name: name.to_string(),
+            description: None,
+            input_schema: Some(json!({"type": "object"})),
+            cache_control: None,
+        };
+
+        // Main Claude Desktop session (has `Agent` tool) -> orchestrator-by-default rule included
+        let main_tools = vec![mk_tool("Read"), mk_tool("Bash"), mk_tool("Agent")];
+        let (append_main, _) = build_bridge_system_prompt(
+            "You are Claude Code.",
+            &main_tools,
+            Some("agybridge_12345678"),
+            false,
+            None,
+            false,
+        );
+        assert!(append_main.contains("Act as an orchestrator by default"));
+        assert!(append_main.contains("MCP tool `Agent`"));
+
+        // Subagent / read-only session (no `Agent`/`Task` tool) -> rule NOT injected
+        let sub_tools = vec![mk_tool("Read"), mk_tool("Grep"), mk_tool("Glob")];
+        let (append_sub, _) = build_bridge_system_prompt(
+            "You are a subagent.",
+            &sub_tools,
+            Some("agybridge_87654321"),
+            false,
+            None,
+            false,
+        );
+        assert!(!append_sub.contains("Act as an orchestrator by default"));
     }
 }
