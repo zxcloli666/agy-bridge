@@ -340,6 +340,9 @@ impl BridgeEngine {
                 .to_rfc3339();
                 if let Ok(idle_ids) = engine.store.find_idle_sessions(&cutoff) {
                     for sid in idle_ids {
+                        if engine.busy_sessions.contains_key(&sid) {
+                            continue;
+                        }
                         if let Some((_, tok)) = engine.session_mcp_tokens.remove(&sid) {
                             engine.mcp.unregister_session(&tok);
                         }
@@ -347,7 +350,17 @@ impl BridgeEngine {
                         engine.session_locks.remove(&sid);
                     }
                 }
+                engine.prune_stale_parked_turns();
             }
+        });
+    }
+
+    /// Removes `parked_turns` entries whose turn finished or whose MCP tool call timed out/canceled.
+    fn prune_stale_parked_turns(&self) {
+        self.parked_turns.retain(|tid, broker| {
+            !broker.completed.load(Ordering::SeqCst)
+                && broker.awaiting_tool_result.load(Ordering::SeqCst)
+                && self.mcp.has_pending_call(tid)
         });
     }
 
@@ -391,10 +404,12 @@ impl BridgeEngine {
             if let Some(broker) = matched_broker {
                 let has_interjection = !extracted.interjection_texts.is_empty()
                     || !extracted.interjection_images.is_empty();
+                let has_system_notif = !extracted.system_notifications.is_empty();
                 info!(
                     session_id = %broker.agy_session_id,
                     tool_results = extracted.tool_results.len(),
                     has_interjection,
+                    has_system_notif,
                     "Resuming suspended ACP turn with client tool_result(s)"
                 );
                 // If client dynamically loaded more tools (e.g. via ToolSearch), update tools_hash & MCP registry
@@ -411,7 +426,21 @@ impl BridgeEngine {
                 let last_idx = extracted.tool_results.len() - 1;
                 for (idx, (tid, result)) in extracted.tool_results.into_iter().enumerate() {
                     let mut mcp_res = self.convert_tool_result_to_mcp(&result).await;
-                    if idx == last_idx && has_interjection {
+                    if idx == last_idx {
+                        if !extracted.system_notifications.is_empty() {
+                            let combined = extracted.system_notifications.join("\n\n");
+                            info!(
+                                session_id = %broker.agy_session_id,
+                                notification_bytes = combined.len(),
+                                "Delivering mid-turn system/subagent notification alongside MCP tool_result"
+                            );
+                            mcp_res.content.push(json!({
+                                "type": "text",
+                                "text": format!(
+                                    "\n\n<system_notification_during_tool_execution>\n{combined}\n</system_notification_during_tool_execution>"
+                                )
+                            }));
+                        }
                         if !extracted.interjection_texts.is_empty() {
                             let combined = extracted.interjection_texts.join("\n\n");
                             info!(
@@ -491,11 +520,19 @@ impl BridgeEngine {
         // Antigravity can rate-limit (429 RESOURCE_EXHAUSTED) burst helper sub-requests on the same
         // model family while a parent session is parked mid-tool-call (e.g. Claude Desktop's
         // `WebSearch` and `WebFetch` sub-requests fired on the parent's model). Route server-side
-        // web searches and tool-less helper sub-requests (only while a parent tool turn is parked!)
-        // onto a fast non-conflicting family, while keeping real parallel user chats/subagents on
-        // their requested model!
-        let is_parked_helper_subrequest =
-            req.messages.len() == 1 && active_tools.is_empty() && !self.parked_turns.is_empty();
+        // web searches and tool-less helper sub-requests (only when a parked parent turn is on the
+        // same non-lightweight model family!) onto a fast non-conflicting family, while keeping
+        // unrelated clients' concurrent requests (e.g. Haiku / Hydrogen batch jobs) on their
+        // requested model.
+        self.prune_stale_parked_turns();
+        let parked_models: Vec<String> = self
+            .parked_turns
+            .iter()
+            .map(|entry| entry.value().model_used.clone())
+            .collect();
+        let is_parked_helper_subrequest = req.messages.len() == 1
+            && active_tools.is_empty()
+            && should_route_parked_helper(&resolved_model.agy_model_id, &parked_models);
         if has_server_web_tools || is_parked_helper_subrequest {
             let busy_models: Vec<String> = self
                 .busy_sessions
@@ -513,6 +550,7 @@ impl BridgeEngine {
                     chosen = %alt.agy_model_id,
                     has_server_web = has_server_web_tools,
                     busy_count = busy_models.len(),
+                    parked_count = parked_models.len(),
                     "Routing sub-request / web search to non-conflicting model to avoid concurrent 429"
                 );
                 resolved_model = alt;
@@ -743,15 +781,12 @@ impl BridgeEngine {
             lru.push_back(session_id.to_string());
             let mut evicted = Vec::new();
             while lru.len() > max_open_acp_sessions {
-                if let Some(candidate) = lru.front().cloned() {
-                    if self.busy_sessions.contains_key(&candidate) {
-                        // Don't evict an actively running/parked session
-                        break;
-                    }
-                    lru.pop_front();
-                    evicted.push(candidate);
-                } else {
+                let Some(idx) = lru.iter().position(|s| !self.busy_sessions.contains_key(s)) else {
+                    // All open sessions are actively running/parked
                     break;
+                };
+                if let Some(candidate) = lru.remove(idx) {
+                    evicted.push(candidate);
                 }
             }
             evicted
@@ -773,12 +808,37 @@ impl BridgeEngine {
         mut mcp_tool_rx: Option<mpsc::UnboundedReceiver<IncomingToolCall>>,
         disable_parallel_tools: bool,
     ) {
+        struct TurnCleanupGuard {
+            engine: Arc<BridgeEngine>,
+            sid: String,
+            broker: Arc<TurnBroker>,
+        }
+
+        impl Drop for TurnCleanupGuard {
+            fn drop(&mut self) {
+                self.broker.completed.store(true, Ordering::SeqCst);
+                self.broker
+                    .awaiting_tool_result
+                    .store(false, Ordering::SeqCst);
+                self.engine.busy_sessions.remove(&self.sid);
+                self.engine
+                    .parked_turns
+                    .retain(|_, b| !Arc::ptr_eq(b, &self.broker));
+            }
+        }
+
         let engine = self.clone();
         let sid = broker.agy_session_id.clone();
         self.busy_sessions
             .insert(sid.clone(), broker.model_used.clone());
+        let cleanup_guard = TurnCleanupGuard {
+            engine: engine.clone(),
+            sid: sid.clone(),
+            broker: broker.clone(),
+        };
 
         tokio::spawn(async move {
+            let _cleanup_guard = cleanup_guard;
             let lock = engine.session_lock(&sid);
             let _session_guard = lock.lock().await;
 
@@ -962,6 +1022,7 @@ impl BridgeEngine {
             broker.completed.store(true, Ordering::SeqCst);
             broker.awaiting_tool_result.store(false, Ordering::SeqCst);
             engine.busy_sessions.remove(&sid);
+            engine.parked_turns.retain(|_, b| !Arc::ptr_eq(b, &broker));
 
             match prompt_result {
                 Some(Ok(res)) => {
@@ -1572,23 +1633,35 @@ struct ExtractedTrailingToolTurn {
     tool_results: Vec<(String, ExtractedToolResult)>,
     interjection_texts: Vec<String>,
     interjection_images: Vec<ImageSource>,
+    system_notifications: Vec<String>,
 }
 
 /// Scans all trailing non-assistant turns (starting from `find_delta_split_index`) so we capture:
-/// 1) Every `tool_result` block belonging to the suspended MCP turn, AND
+/// 1) Every `tool_result` block belonging to the suspended MCP turn,
 /// 2) Any real user text/image interjection sent alongside or immediately after the `tool_result`
-///    (e.g. a queued follow-up message typed in Claude Desktop while a tool was running).
+///    (e.g. a queued follow-up message typed in Claude Desktop while a tool was running), AND
+/// 3) Any trailing `role: "system"` notifications (e.g. Claude Desktop's `<task-notification>`
+///    delivering a completed background subagent's report mid-turn!).
 fn extract_trailing_tool_results(messages: &[Message]) -> ExtractedTrailingToolTurn {
     let mut out = ExtractedTrailingToolTurn {
         tool_results: Vec::new(),
         interjection_texts: Vec::new(),
         interjection_images: Vec::new(),
+        system_notifications: Vec::new(),
     };
     if messages.is_empty() {
         return out;
     }
     let split_idx = find_delta_split_index(messages);
     for msg in &messages[split_idx..] {
+        if msg.role == "system" {
+            let text = blocks_to_plain_text(&msg.content.into_blocks());
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                out.system_notifications.push(trimmed.to_string());
+            }
+            continue;
+        }
         if msg.role != "user" {
             continue;
         }
@@ -1609,11 +1682,24 @@ fn extract_trailing_tool_results(messages: &[Message]) -> ExtractedTrailingToolT
                     ));
                 }
                 ContentBlock::Text { text, .. } => {
-                    // Strip routine volatile `<system-reminder>` wrappers; keep genuine user messages!
+                    // Strip routine volatile `<system-reminder>` wrappers from user interjections,
+                    // while preserving any embedded `<task-notification>` / subagent completion notices!
                     let cleaned = strip_system_reminders(&text);
                     let trimmed = cleaned.trim();
                     if !trimmed.is_empty() {
                         out.interjection_texts.push(trimmed.to_string());
+                    } else {
+                        let lower = text.to_ascii_lowercase();
+                        if lower.contains("task-notification")
+                            || lower.contains("teammate-message")
+                            || lower.contains("background agent")
+                            || lower.contains("subagent")
+                        {
+                            let raw_trimmed = text.trim();
+                            if !raw_trimmed.is_empty() {
+                                out.system_notifications.push(raw_trimmed.to_string());
+                            }
+                        }
                     }
                 }
                 ContentBlock::Image { source, .. } => {
@@ -1644,6 +1730,22 @@ fn model_family_key(model_id: &str) -> &'static str {
     } else {
         "other"
     }
+}
+
+/// Returns true when a 1-shot tool-less request looks like a helper sub-request (e.g. Claude
+/// Desktop's `WebFetch`) sharing the same non-lightweight model family as a currently parked
+/// parent turn. Fast `hydrogen` (`haiku`) requests are never escalated to heavier models.
+fn should_route_parked_helper(requested_agy_model: &str, parked_models: &[String]) -> bool {
+    if parked_models.is_empty() {
+        return false;
+    }
+    let req_family = model_family_key(requested_agy_model);
+    if req_family == "hydrogen" {
+        return false;
+    }
+    parked_models
+        .iter()
+        .any(|m| model_family_key(m) == req_family)
 }
 
 /// Picks a fast, non-conflicting model for server-side `web_search_*` requests or
@@ -2798,6 +2900,7 @@ mod tests {
         assert_eq!(extracted.tool_results.len(), 1);
         assert_eq!(extracted.tool_results[0].0, "toolu_123");
         assert!(extracted.interjection_texts.is_empty());
+        assert_eq!(extracted.system_notifications, vec!["reminder".to_string()]);
     }
 
     #[test]
@@ -2923,6 +3026,30 @@ mod tests {
             pick_non_conflicting_helper_model("gemini-pro-orchestrator-neon", &[], &avail, true)
                 .unwrap();
         assert_eq!(alt3.agy_model_id, "gemini-4-hydrogen-medium");
+    }
+
+    #[test]
+    fn parked_helper_routing_only_matches_same_non_lightweight_family() {
+        let parked_neon = vec!["gemini-4-neon".to_string()];
+        let parked_hydrogen = vec!["gemini-4-hydrogen-low".to_string()];
+
+        // 1-shot Neon helper while Neon parent is parked -> reroute off Neon
+        assert!(should_route_parked_helper(
+            "gemini-4-neon-high",
+            &parked_neon
+        ));
+        // Unrelated Haiku/Hydrogen batch request while Neon parent is parked -> keep on Hydrogen
+        assert!(!should_route_parked_helper(
+            "gemini-4-hydrogen-low",
+            &parked_neon
+        ));
+        // Fast Hydrogen request never escalates to heavier models even if Hydrogen is parked
+        assert!(!should_route_parked_helper(
+            "gemini-4-hydrogen-low",
+            &parked_hydrogen
+        ));
+        // Nothing parked -> never reroute
+        assert!(!should_route_parked_helper("gemini-4-neon-high", &[]));
     }
 
     #[test]

@@ -121,6 +121,11 @@ impl McpRegistry {
         }
     }
 
+    /// Check whether a suspended `tool_use_id` is still awaiting a client `tool_result`.
+    pub fn has_pending_call(&self, tool_use_id: &str) -> bool {
+        self.pending_calls.contains_key(tool_use_id)
+    }
+
     /// Look up which `agy_session_id` owns a pending `tool_use_id`.
     pub fn session_for_tool_call(&self, tool_use_id: &str) -> Option<String> {
         self.pending_calls
