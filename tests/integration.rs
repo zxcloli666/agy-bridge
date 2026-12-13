@@ -923,3 +923,217 @@ async fn test_ephemeral_suggestion_mode_forks_without_poisoning_parent_session()
         "true"
     );
 }
+
+#[tokio::test]
+async fn test_session_memory_tools_ui_thinking_and_compaction_survival() {
+    let srv = TestServer::start(None).await;
+    let client_tools = json!([
+        {
+            "name": "Bash",
+            "description": "Run shell command",
+            "input_schema": {
+                "type": "object",
+                "properties": { "command": { "type": "string" } },
+                "required": ["command"]
+            }
+        }
+    ]);
+
+    // 1. Turn 1: model invokes bridge-native `session_remember` (handled inside bridge, never returned as client tool_use!)
+    let r1 = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 512,
+            "system": "You are Claude Code.",
+            "thinking": { "type": "enabled", "budget_tokens": 2048 },
+            "tools": client_tools,
+            "messages": [{"role": "user", "content": "REMEMBER_NOTE please"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    let b1: Value = r1.json().await.unwrap();
+    assert_eq!(b1["stop_reason"], "end_turn");
+    let content1 = b1["content"].as_array().unwrap();
+    let thinking1 = content1
+        .iter()
+        .find(|b| b["type"] == "thinking")
+        .and_then(|b| b["thinking"].as_str())
+        .unwrap_or("");
+    let text1 = content1
+        .iter()
+        .find(|b| b["type"] == "text")
+        .and_then(|b| b["text"].as_str())
+        .unwrap_or("");
+    assert!(
+        thinking1.contains("[Session note saved: cleanup_worktree"),
+        "UI thinking must show saved session note, got: {thinking1}"
+    );
+    assert!(
+        text1.contains("Saved session-only note [cleanup_worktree]"),
+        "Tool result returned inside bridge, got: {text1}"
+    );
+    assert!(
+        !content1.iter().any(|b| b["type"] == "tool_use"),
+        "Bridge-native session_remember must NEVER leak as client tool_use"
+    );
+
+    // 2. Turn 2 (warm follow-up): prompt automatically receives `<session_memory_reminders>`
+    let r2 = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 512,
+            "system": "You are Claude Code.",
+            "tools": client_tools,
+            "messages": [
+                {"role": "user", "content": "REMEMBER_NOTE please"},
+                {"role": "assistant", "content": text1},
+                {"role": "user", "content": "What is next?"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    let b2: Value = r2.json().await.unwrap();
+    let text2 = b2["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text2.contains("<session_memory_reminders>")
+            && text2.contains("[cleanup_worktree]: Delete /tmp/wt-44 after merging PR #44"),
+        "Warm follow-up must inject active session notes, got: {text2}"
+    );
+
+    // 3. Turn 3: Claude Desktop runs `/compact` (different system prompt + tools: [])
+    let r_compact = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 1024,
+            "system": "You are a helpful AI assistant tasked with summarizing conversations.",
+            "messages": [
+                {"role": "user", "content": "REMEMBER_NOTE please"},
+                {"role": "assistant", "content": text1},
+                {"role": "user", "content": "What is next?"},
+                {"role": "assistant", "content": text2},
+                {"role": "user", "content": "Your task is to create a detailed summary of the conversation so far. Wrap scratchpad in <analysis> and final summary in <summary>."}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_compact.status(), 200);
+    let b_compact: Value = r_compact.json().await.unwrap();
+    let compact_raw = b_compact["content"][0]["text"].as_str().unwrap();
+    assert!(
+        compact_raw.contains("saw_reminders=true"),
+        "Compaction prompt must also see active session notes, got: {compact_raw}"
+    );
+    // Simulate Claude Code stripping <analysis> and extracting <summary> body into continued messages[0]
+    let summary_body = compact_raw
+        .split("<summary>")
+        .nth(1)
+        .unwrap()
+        .split("</summary>")
+        .next()
+        .unwrap()
+        .trim();
+
+    // 4. Turn 4: Post-compaction continuation chat MUST inherit `[cleanup_worktree]`, show it in UI Thinking, and allow `session_forget`!
+    let continued_prompt = format!(
+        "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary:\n{summary_body}\n\nFORGET_NOTE now that cleanup is done"
+    );
+    let r4 = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 512,
+            "system": "You are Claude Code.",
+            "thinking": { "type": "enabled", "budget_tokens": 2048 },
+            "tools": client_tools,
+            "messages": [{"role": "user", "content": continued_prompt}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r4.status(), 200);
+    let b4: Value = r4.json().await.unwrap();
+    let content4 = b4["content"].as_array().unwrap();
+    let thinking4 = content4
+        .iter()
+        .find(|b| b["type"] == "thinking")
+        .and_then(|b| b["thinking"].as_str())
+        .unwrap_or("");
+    let text4 = content4
+        .iter()
+        .find(|b| b["type"] == "text")
+        .and_then(|b| b["text"].as_str())
+        .unwrap_or("");
+    assert!(
+        thinking4.contains("[Session notes restored after compaction: cleanup_worktree]"),
+        "UI thinking must show restored note after compaction, got: {thinking4}"
+    );
+    assert!(
+        thinking4.contains("[Session note forgotten: cleanup_worktree]"),
+        "UI thinking must show forgotten note, got: {thinking4}"
+    );
+    assert!(
+        text4.contains("Removed session note [cleanup_worktree]")
+            && text4.contains("PromptHadReminder=true"),
+        "Post-compaction turn must receive reminder and successfully forget it, got: {text4}"
+    );
+
+    // 5. Turn 5 (next turn on post-compaction session after forget): NO reminders injected
+    let r5 = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 512,
+            "system": "You are Claude Code.",
+            "tools": client_tools,
+            "messages": [
+                {"role": "user", "content": continued_prompt},
+                {"role": "assistant", "content": text4},
+                {"role": "user", "content": "All done?"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r5.status(), 200);
+    let b5: Value = r5.json().await.unwrap();
+    let text5 = b5["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !text5.contains("<session_memory_reminders>"),
+        "Forgotten note must not be injected on subsequent turns, got: {text5}"
+    );
+
+    // 6. Brand new unrelated chat must NEVER inherit any notes from the compacted session
+    let r_new = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 256,
+            "system": "You are Claude Code.",
+            "tools": client_tools,
+            "messages": [{"role": "user", "content": "Brand new chat about something completely unrelated"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_new.status(), 200);
+    let b_new: Value = r_new.json().await.unwrap();
+    let text_new = b_new["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !text_new.contains("<session_memory_reminders>"),
+        "Session notes must NEVER leak into a new unrelated chat, got: {text_new}"
+    );
+}

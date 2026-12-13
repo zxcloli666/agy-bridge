@@ -25,8 +25,11 @@ use crate::anthropic::types::{
     ToolDefinition, ToolResultContent, Usage,
 };
 use crate::config::Config;
-use crate::mcp::{IncomingToolCall, McpRegistry, McpToolResult};
-use crate::store::Store;
+use crate::mcp::{
+    IncomingToolCall, McpRegistry, McpSessionEvent, McpToolResult, SESSION_FORGET_TOOL,
+    SESSION_REMEMBER_TOOL, can_inject_session_memory_tools,
+};
+use crate::store::{SessionNote, Store};
 use crate::usage::UsageCache;
 
 /// Events delivered from a running ACP turn to the HTTP streaming/non-streaming handler.
@@ -66,6 +69,10 @@ struct TurnBroker {
     /// forked/temporary ACP session must never overwrite SQLite prefix hashes and should
     /// be closed immediately when the turn finishes.
     ephemeral: bool,
+    /// When this turn is a `/compact` or auto-compact summarization of an existing session
+    /// that holds active session-only notes, stores that source `agy_session_id` so we can
+    /// record a compaction handoff snippet once the summary is generated.
+    compaction_source_session_id: Option<String>,
 }
 
 impl TurnBroker {
@@ -76,6 +83,7 @@ impl TurnBroker {
         tools_hash: String,
         mcp_token: Option<String>,
         ephemeral: bool,
+        compaction_source_session_id: Option<String>,
     ) -> Self {
         Self {
             agy_session_id,
@@ -90,6 +98,7 @@ impl TurnBroker {
             acc_text: Mutex::new(String::new()),
             acc_tool_uses: Mutex::new(Vec::new()),
             ephemeral,
+            compaction_source_session_id,
         }
     }
 
@@ -166,6 +175,32 @@ impl ActiveTurnStream {
         let duration_ms = self.started_at.elapsed().as_millis() as u64;
         let cached = usage.cache_read_input_tokens.unwrap_or(0);
 
+        // If this turn compacted an existing session that has session-only notes, record a
+        // deterministic summary snippet so the post-compaction continuation turn inherits them.
+        if stop_reason != StopReason::ToolUse {
+            if let Some(ref src_sid) = self.broker.compaction_source_session_id {
+                let assistant_text: String = assistant_blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        ResponseContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if let Some(snippet) = extract_compaction_summary_snippet(&assistant_text) {
+                    if let Err(e) = self.store.record_compaction_handoff(src_sid, &snippet) {
+                        warn!(error = %e, "Failed to record compaction handoff in SQLite");
+                    } else {
+                        info!(
+                            source_session_id = %src_sid,
+                            snippet_len = snippet.len(),
+                            "Recorded compaction handoff for session-only memory notes"
+                        );
+                    }
+                }
+            }
+        }
+
         // NEVER persist a mid-tool-call suspended session OR an ephemeral throwaway turn
         // (such as Claude Desktop's automatic `[SUGGESTION MODE]` side-request) as a
         // resumable prefix in SQLite!
@@ -198,11 +233,13 @@ impl ActiveTurnStream {
             }
 
             let new_prefix_hash = compute_messages_hash(&self.broker.system_hash, &updated_msgs);
+            let new_messages_hash = compute_messages_only_hash(&updated_msgs);
             let current_tools_hash = self.broker.tools_hash.lock().await.clone();
 
             if let Err(e) = self.store.upsert_session(
                 &self.agy_session_id,
                 &new_prefix_hash,
+                &new_messages_hash,
                 &self.broker.system_hash,
                 &current_tools_hash,
                 &self.broker.model_used,
@@ -278,6 +315,7 @@ impl BridgeEngine {
         mcp: Arc<McpRegistry>,
         store: Arc<Store>,
     ) -> Self {
+        mcp.attach_store(store.clone());
         let mapper = Arc::new(
             ModelMapper::new(
                 config.default_model.clone(),
@@ -577,11 +615,29 @@ impl BridgeEngine {
         // cold-start bootstrap on the user's real next message. Instead, fork the warm session
         // (preserving KV-cache!) and close the ephemeral fork right after the turn finishes.
         let is_ephemeral = is_ephemeral_suggestion_request(delta_msgs);
+        let is_structured_json = req
+            .output_config
+            .as_ref()
+            .and_then(|c| c.format.as_ref())
+            .is_some();
+        let enable_session_memory = !active_tools.is_empty()
+            && !is_ephemeral
+            && !has_server_web_tools
+            && !is_structured_json
+            && can_inject_session_memory_tools(&active_tools);
+        let is_compaction = !is_ephemeral
+            && !prefix_msgs.is_empty()
+            && is_compaction_request(delta_msgs, &system_text, active_tools.is_empty());
+
+        let mut compaction_source_session_id: Option<String> = None;
+        let mut compaction_notes_for_prompt: Vec<SessionNote> = Vec::new();
+        let mut inherit_notes_from: Option<String> = None;
+        let mut restored_notes_notice: Option<String> = None;
 
         let mut reused_session: Option<(
             String,
             Option<String>,
-            Option<mpsc::UnboundedReceiver<IncomingToolCall>>,
+            Option<mpsc::UnboundedReceiver<McpSessionEvent>>,
         )> = None;
         if !prefix_msgs.is_empty() {
             let prefix_hash = compute_messages_hash(&system_hash, prefix_msgs);
@@ -601,6 +657,7 @@ impl BridgeEngine {
                             &active_tools,
                             rec.mcp_token.as_deref(),
                             &rec.agy_session_id,
+                            enable_session_memory,
                         )
                         .await;
                     if self
@@ -629,6 +686,17 @@ impl BridgeEngine {
                                 }
                             }
                         } else {
+                            if is_compaction {
+                                if let Ok(notes) =
+                                    self.store.list_session_notes(&rec.agy_session_id)
+                                {
+                                    if !notes.is_empty() {
+                                        compaction_source_session_id =
+                                            Some(rec.agy_session_id.clone());
+                                        compaction_notes_for_prompt = notes;
+                                    }
+                                }
+                            }
                             info!(
                                 session_id = %rec.agy_session_id,
                                 prefix_msgs = prefix_msgs.len(),
@@ -642,7 +710,36 @@ impl BridgeEngine {
             }
         }
 
-        let (agy_session_id, session_reused, mcp_token, mcp_tool_rx, prompt_blocks) =
+        // If exact `(prefix_hash, system_hash, tools_hash)` missed (e.g. `/compact` runs with
+        // `tools: []` and its own system prompt, or user toggled MCP plugins mid-chat), check
+        // pure `messages_hash` so session-only notes seamlessly survive both compaction and tool changes.
+        if reused_session.is_none() && !prefix_msgs.is_empty() && !is_ephemeral {
+            let prefix_messages_hash = compute_messages_only_hash(prefix_msgs);
+            if let Ok(Some(prev_rec)) = self
+                .store
+                .find_session_by_messages_hash(&prefix_messages_hash)
+            {
+                if let Ok(prev_notes) = self.store.list_session_notes(&prev_rec.agy_session_id) {
+                    if !prev_notes.is_empty() {
+                        if is_compaction {
+                            info!(
+                                source_session_id = %prev_rec.agy_session_id,
+                                notes = prev_notes.len(),
+                                "Detected compaction of session with active notes; arming compaction handoff"
+                            );
+                            compaction_source_session_id = Some(prev_rec.agy_session_id);
+                            compaction_notes_for_prompt = prev_notes;
+                        } else {
+                            inherit_notes_from = Some(prev_rec.agy_session_id);
+                        }
+                    }
+                }
+            }
+        }
+
+        let is_ephemeral_turn = is_ephemeral || (is_compaction && reused_session.is_none());
+
+        let (agy_session_id, session_reused, mcp_token, mcp_event_rx, mut prompt_blocks) =
             if let Some((sid, existing_mcp_token, mcp_rx)) = reused_session {
                 let blocks = self
                     .build_delta_prompt_blocks(delta_msgs, req.tool_choice.as_ref())
@@ -653,10 +750,14 @@ impl BridgeEngine {
                 // Skip MCP tool registration for ephemeral suggestion-mode requests (they never use tools).
                 let bootstrap_tools: &[ToolDefinition] =
                     if is_ephemeral { &[] } else { &active_tools };
-                let (mcp_servers, mcp_tok, mcp_server_name, mcp_tool_rx) =
+                let (mcp_servers, mcp_tok, mcp_server_name, mcp_event_rx) =
                     if !bootstrap_tools.is_empty() {
-                        let (tool_tx, tool_rx) = mpsc::unbounded_channel();
-                        let tok = self.mcp.register_session(bootstrap_tools.to_vec(), tool_tx);
+                        let (event_tx, event_rx) = mpsc::unbounded_channel();
+                        let tok = self.mcp.register_session(
+                            bootstrap_tools.to_vec(),
+                            event_tx,
+                            enable_session_memory,
+                        );
                         let srv_name = format!("agybridge_{}", &tok[..8]);
                         let port = *self.internal_port.lock().await;
                         let srv = AcpMcpServerHttp {
@@ -665,7 +766,7 @@ impl BridgeEngine {
                             url: format!("http://127.0.0.1:{port}/_internal/mcp/{tok}"),
                             headers: vec![],
                         };
-                        (vec![srv], Some(tok), Some(srv_name), Some(tool_rx))
+                        (vec![srv], Some(tok), Some(srv_name), Some(event_rx))
                     } else {
                         (vec![], None, None, None)
                     };
@@ -677,6 +778,7 @@ impl BridgeEngine {
                     has_server_web_tools && !is_ephemeral,
                     req.output_config.as_ref(),
                     self.config.allow_builtin_tools,
+                    enable_session_memory,
                 );
 
                 let sess = self
@@ -703,6 +805,46 @@ impl BridgeEngine {
                         .insert(sess.session_id.clone(), tok.clone());
                 }
 
+                // Carry over session-only notes either from a same-chat cold start (e.g. tools changed)
+                // or from a recorded `/compact` / auto-compact handoff matching `messages[0]`.
+                if let Some(ref prev_sid) = inherit_notes_from {
+                    if let Ok(copied) = self.store.copy_session_notes(prev_sid, &sess.session_id) {
+                        if !copied.is_empty() {
+                            info!(
+                                from_session_id = %prev_sid,
+                                to_session_id = %sess.session_id,
+                                count = copied.len(),
+                                "Carried over session-only notes to fresh session"
+                            );
+                        }
+                    }
+                } else if !is_ephemeral && !is_compaction && !req.messages.is_empty() {
+                    let first_text = blocks_to_plain_text(&req.messages[0].content.into_blocks());
+                    if first_text.len() >= 40 {
+                        let norm = normalize_whitespace(&first_text);
+                        if let Ok(Some(src_sid)) = self.store.find_compaction_handoff_match(&norm) {
+                            if let Ok(copied) =
+                                self.store.copy_session_notes(&src_sid, &sess.session_id)
+                            {
+                                if !copied.is_empty() {
+                                    let keys: Vec<&str> =
+                                        copied.iter().map(|n| n.key.as_str()).collect();
+                                    info!(
+                                        from_session_id = %src_sid,
+                                        to_session_id = %sess.session_id,
+                                        count = copied.len(),
+                                        "Restored session-only notes across compaction"
+                                    );
+                                    restored_notes_notice = Some(format!(
+                                        "\n[Session notes restored after compaction: {}]\n",
+                                        keys.join(", ")
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let sys_prefix_bytes = inline_sys_prefix.as_ref().map_or(0, String::len);
                 let mut blocks = self
                     .build_bootstrap_prompt_blocks(
@@ -714,12 +856,28 @@ impl BridgeEngine {
                 if let Some(sys_prefix) = inline_sys_prefix {
                     blocks.insert(0, AcpPromptBlock::Text { text: sys_prefix });
                 }
-                (sess.session_id, false, mcp_tok, mcp_tool_rx, blocks)
+                (sess.session_id, false, mcp_tok, mcp_event_rx, blocks)
             };
+
+        // Inject active session-only reminders at the tail of the delta prompt (never into the
+        // system prompt, so historical prefix KV cache stays 100% warm; 0 extra tokens when empty).
+        if !is_ephemeral {
+            if !compaction_notes_for_prompt.is_empty() {
+                prompt_blocks.push(AcpPromptBlock::Text {
+                    text: format_session_memory_prompt_block(&compaction_notes_for_prompt, true),
+                });
+            } else if let Ok(active_notes) = self.store.list_session_notes(&agy_session_id) {
+                if !active_notes.is_empty() {
+                    prompt_blocks.push(AcpPromptBlock::Text {
+                        text: format_session_memory_prompt_block(&active_notes, false),
+                    });
+                }
+            }
+        }
 
         // Record LRU & evict oldest idle ACP session if > max live sessions are open
         // (skip for ephemeral forked/temporary sessions since they are closed right after the turn).
-        if !is_ephemeral {
+        if !is_ephemeral_turn {
             self.touch_open_session(&agy_session_id).await;
         }
 
@@ -733,7 +891,7 @@ impl BridgeEngine {
             )
             .await
         {
-            if is_ephemeral {
+            if is_ephemeral_turn {
                 self.acp.close_session(&agy_session_id).await;
             }
             return Err(map_acp_error(e));
@@ -745,9 +903,13 @@ impl BridgeEngine {
             system_hash,
             tools_hash,
             mcp_token.clone(),
-            is_ephemeral,
+            is_ephemeral_turn,
+            compaction_source_session_id,
         ));
         let rx = broker.attach_consumer().await;
+        if let Some(notice) = restored_notes_notice {
+            broker.emit(TurnStreamItem::ThinkingDelta(notice)).await;
+        }
 
         let disable_parallel = matches!(
             req.tool_choice,
@@ -762,7 +924,12 @@ impl BridgeEngine {
         );
 
         // Spawn background turn driver that pumps ACP events + MCP tool calls into `broker`.
-        self.spawn_turn_driver(broker.clone(), prompt_blocks, mcp_tool_rx, disable_parallel);
+        self.spawn_turn_driver(
+            broker.clone(),
+            prompt_blocks,
+            mcp_event_rx,
+            disable_parallel,
+        );
 
         Ok(ActiveTurnStream {
             message_id,
@@ -788,23 +955,31 @@ impl BridgeEngine {
         active_tools: &[ToolDefinition],
         existing_token: Option<&str>,
         agy_session_id: &str,
+        enable_session_memory: bool,
     ) -> (
         Vec<AcpMcpServerHttp>,
         Option<String>,
-        Option<mpsc::UnboundedReceiver<IncomingToolCall>>,
+        Option<mpsc::UnboundedReceiver<McpSessionEvent>>,
     ) {
         if active_tools.is_empty() {
             return (vec![], None, None);
         }
         let port = *self.internal_port.lock().await;
-        let (tool_tx, tool_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
         let tok = match existing_token {
             Some(existing) => {
-                self.mcp
-                    .register_with_token(existing, active_tools.to_vec(), tool_tx);
+                self.mcp.register_with_token(
+                    existing,
+                    active_tools.to_vec(),
+                    event_tx,
+                    enable_session_memory,
+                );
                 existing.to_string()
             }
-            None => self.mcp.register_session(active_tools.to_vec(), tool_tx),
+            None => {
+                self.mcp
+                    .register_session(active_tools.to_vec(), event_tx, enable_session_memory)
+            }
         };
         self.mcp.bind_agy_session(&tok, agy_session_id);
         let srv_name = format!("agybridge_{}", &tok[..8]);
@@ -816,7 +991,7 @@ impl BridgeEngine {
                 headers: vec![],
             }],
             Some(tok),
-            Some(tool_rx),
+            Some(event_rx),
         )
     }
 
@@ -852,7 +1027,7 @@ impl BridgeEngine {
         self: &Arc<Self>,
         broker: Arc<TurnBroker>,
         prompt_blocks: Vec<AcpPromptBlock>,
-        mut mcp_tool_rx: Option<mpsc::UnboundedReceiver<IncomingToolCall>>,
+        mut mcp_event_rx: Option<mpsc::UnboundedReceiver<McpSessionEvent>>,
         disable_parallel_tools: bool,
     ) {
         struct TurnCleanupGuard {
@@ -911,32 +1086,45 @@ impl BridgeEngine {
                 tokio::select! {
                     biased;
 
-                    // 1. Incoming MCP client tool calls (highest priority: suspend turn and hand back to HTTP client!)
-                    maybe_tc = recv_optional(&mut mcp_tool_rx) => {
-                        if let Some(first_tc) = maybe_tc {
-                            let mut batch = vec![first_tc];
-                            if !disable_parallel_tools {
-                                // Brief coalesce window to capture parallel tool calls issued in the same step
-                                let deadline = tokio::time::Instant::now() + Duration::from_millis(120);
-                                while let Ok(Some(next_tc)) = tokio::time::timeout_at(deadline, recv_optional(&mut mcp_tool_rx)).await {
-                                    batch.push(next_tc);
+                    // 1. Incoming MCP events (client tool calls suspend turn; bridge-native session memory notices stream to Thinking!)
+                    maybe_mcp = recv_optional(&mut mcp_event_rx) => {
+                        match maybe_mcp {
+                            Some(McpSessionEvent::ThinkingNotice(notice)) => {
+                                got_first_thought = true;
+                                broker.emit(TurnStreamItem::ThinkingDelta(notice)).await;
+                            }
+                            Some(McpSessionEvent::ToolCall(first_tc)) => {
+                                let mut batch = vec![first_tc];
+                                if !disable_parallel_tools {
+                                    // Brief coalesce window to capture parallel tool calls issued in the same step
+                                    let deadline = tokio::time::Instant::now() + Duration::from_millis(120);
+                                    while let Ok(Some(next_ev)) = tokio::time::timeout_at(deadline, recv_optional(&mut mcp_event_rx)).await {
+                                        match next_ev {
+                                            McpSessionEvent::ToolCall(tc) => batch.push(tc),
+                                            McpSessionEvent::ThinkingNotice(notice) => {
+                                                got_first_thought = true;
+                                                broker.emit(TurnStreamItem::ThinkingDelta(notice)).await;
+                                            }
+                                        }
+                                    }
                                 }
+                                broker.awaiting_tool_result.store(true, Ordering::SeqCst);
+                                {
+                                    let mut acc = broker.acc_tool_uses.lock().await;
+                                    acc.extend(batch.clone());
+                                }
+                                for tc in &batch {
+                                    engine.parked_turns.insert(tc.id.clone(), broker.clone());
+                                }
+                                tool_rounds += 1;
+                                broker.emit(TurnStreamItem::ToolCalls(batch)).await;
+                                // Detach current HTTP consumer so the next POST /v1/messages with tool_result attaches cleanly
+                                broker.detach_consumer().await;
                             }
-                            broker.awaiting_tool_result.store(true, Ordering::SeqCst);
-                            {
-                                let mut acc = broker.acc_tool_uses.lock().await;
-                                acc.extend(batch.clone());
+                            None => {
+                                // Channel closed; stop polling it so other select branches aren't starved
+                                mcp_event_rx = None;
                             }
-                            for tc in &batch {
-                                engine.parked_turns.insert(tc.id.clone(), broker.clone());
-                            }
-                            tool_rounds += 1;
-                            broker.emit(TurnStreamItem::ToolCalls(batch)).await;
-                            // Detach current HTTP consumer so the next POST /v1/messages with tool_result attaches cleanly
-                            broker.detach_consumer().await;
-                        } else {
-                            // Channel closed; stop polling it so other select branches aren't starved
-                            mcp_tool_rx = None;
                         }
                     }
 
@@ -1984,6 +2172,7 @@ fn build_bridge_system_prompt(
     has_server_web_tools: bool,
     output_config: Option<&crate::anthropic::types::OutputConfig>,
     allow_builtin_tools: bool,
+    enable_session_memory: bool,
 ) -> (String, Option<String>) {
     let mut short_append = Vec::new();
     let mut inline_parts = Vec::new();
@@ -1999,11 +2188,12 @@ fn build_bridge_system_prompt(
             );
         } else {
             let srv = mcp_server_name.unwrap_or("client");
-            let names = tools
-                .iter()
-                .map(|t| t.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let mut tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+            if enable_session_memory {
+                tool_names.push(SESSION_REMEMBER_TOOL);
+                tool_names.push(SESSION_FORGET_TOOL);
+            }
+            let names = tool_names.join(", ");
             let is_structured_json = output_config.and_then(|c| c.format.as_ref()).is_some();
             let pacing_rule = if is_structured_json {
                 ""
@@ -2023,8 +2213,13 @@ fn build_bridge_system_prompt(
             } else {
                 String::new()
             };
+            let session_memory_rule = if enable_session_memory && !is_structured_json {
+                " Session-only memory (`session_remember` / `session_forget`): Use these tools strictly for temporary reminders or cleanup checklists scoped to THIS chat only (e.g. deleting temporary worktrees/files before finishing, pending follow-ups — they survive turns and `/compact` in this chat and vanish in new chats); call `session_forget` once completed. NEVER confuse them with permanent cross-chat memory (keep using the client's memory system such as Claude Memory / MEMORY.md for durable cross-session preferences/facts)."
+            } else {
+                ""
+            };
             short_append.push(format!(
-                "API Bridge Mode: Follow `<system_instructions>` as your primary persona. NEVER call any built-in Antigravity tools (no read_file, write_file, edit_file, run_command, list_dir, find_by_name, grep_search, search_web, read_url_content, invoke_subagent, run_workflow, swarm, update_steps, schedule, or ask_question). Only call client tools via MCP server `{srv}` ({names}).{pacing_rule}{orchestrator_rule}"
+                "API Bridge Mode: Follow `<system_instructions>` as your primary persona. NEVER call any built-in Antigravity tools (no read_file, write_file, edit_file, run_command, list_dir, find_by_name, grep_search, search_web, read_url_content, invoke_subagent, run_workflow, swarm, update_steps, schedule, or ask_question). Only call client tools via MCP server `{srv}` ({names}).{pacing_rule}{orchestrator_rule}{session_memory_rule}"
             ));
         }
     }
@@ -2652,6 +2847,89 @@ fn map_acp_usage(u: &AcpUsage) -> Usage {
             None
         },
     }
+}
+
+/// Canonical hash over `messages` ONLY (ignoring `system_hash` and `tools_hash`),
+/// used to recognize the same chat during `/compact` or after client tool-list changes.
+pub fn compute_messages_only_hash(messages: &[Message]) -> String {
+    compute_messages_hash("msgs-only:v1", messages)
+}
+
+/// Detects Claude Code / Claude Desktop manual `/compact` and automatic context-compaction
+/// summarization requests on top of an existing conversation history.
+pub fn is_compaction_request(delta_msgs: &[Message], system_text: &str, tools_empty: bool) -> bool {
+    let delta_text: String = delta_msgs
+        .iter()
+        .filter(|m| m.role == "user")
+        .map(|m| blocks_to_plain_text(&m.content.into_blocks()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let lower = delta_text.to_ascii_lowercase();
+    let sys_lower = system_text.to_ascii_lowercase();
+
+    let explicit_claude_compact = lower
+        .contains("your task is to create a detailed summary of the conversation so far")
+        || (lower.contains("<analysis>") && lower.contains("<summary>"))
+        || lower.contains("provide your summary based on the conversation so far")
+        || sys_lower.contains("helpful ai assistant tasked with summarizing conversations");
+
+    if explicit_claude_compact {
+        return true;
+    }
+
+    tools_empty
+        && (lower.contains("detailed summary of the conversation")
+            || lower.contains("summarize the conversation so far")
+            || lower.contains("compact the conversation"))
+}
+
+pub fn normalize_whitespace(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Extracts a stable normalized excerpt from a compaction response (`<summary>...</summary>`
+/// preferred) so the post-compaction continuation turn can be matched unambiguously.
+pub fn extract_compaction_summary_snippet(assistant_text: &str) -> Option<String> {
+    let body = if let Some(start) = assistant_text.find("<summary>") {
+        let after = &assistant_text[start + "<summary>".len()..];
+        if let Some(end) = after.find("</summary>") {
+            &after[..end]
+        } else {
+            after
+        }
+    } else if let Some(end_analysis) = assistant_text.find("</analysis>") {
+        &assistant_text[end_analysis + "</analysis>".len()..]
+    } else {
+        assistant_text
+    };
+
+    let mut norm = normalize_whitespace(body);
+    if let Some(stripped) = norm.strip_prefix("Summary:") {
+        norm = stripped.trim_start().to_string();
+    }
+    if norm.chars().count() < 24 {
+        return None;
+    }
+    let snippet: String = norm.chars().take(160).collect();
+    Some(snippet)
+}
+
+fn format_session_memory_prompt_block(notes: &[SessionNote], is_compaction: bool) -> String {
+    let mut out = String::from("\n<session_memory_reminders>\n");
+    if is_compaction {
+        out.push_str(
+            "Active temporary reminders for THIS session (preserve any still-pending reminders verbatim in your summary):\n",
+        );
+    } else {
+        out.push_str(
+            "Active temporary reminders for THIS session only (call `session_forget` once completed; do not confuse with permanent cross-chat memory):\n",
+        );
+    }
+    for note in notes {
+        out.push_str(&format!("- [{}]: {}\n", note.key, note.content));
+    }
+    out.push_str("</session_memory_reminders>");
+    out
 }
 
 /// Returns `true` when the incoming trailing delta is an automatic, throwaway side-request
@@ -3392,7 +3670,7 @@ mod tests {
             cache_control: None,
         };
 
-        // Main Claude Desktop session (has `Agent` tool) -> orchestrator-by-default rule included
+        // Main Claude Desktop session (has `Agent` tool) -> orchestrator-by-default + session memory rules included
         let main_tools = vec![mk_tool("Read"), mk_tool("Bash"), mk_tool("Agent")];
         let (append_main, _) = build_bridge_system_prompt(
             "You are Claude Code.",
@@ -3401,11 +3679,14 @@ mod tests {
             false,
             None,
             false,
+            true,
         );
         assert!(append_main.contains("Act as an orchestrator by default"));
         assert!(append_main.contains("MCP tool `Agent`"));
+        assert!(append_main.contains("session_remember"));
+        assert!(append_main.contains("session_forget"));
 
-        // Subagent / read-only session (no `Agent`/`Task` tool) -> rule NOT injected
+        // Subagent / read-only session (no `Agent`/`Task` tool, session memory disabled) -> neither rule injected
         let sub_tools = vec![mk_tool("Read"), mk_tool("Grep"), mk_tool("Glob")];
         let (append_sub, _) = build_bridge_system_prompt(
             "You are a subagent.",
@@ -3414,8 +3695,42 @@ mod tests {
             false,
             None,
             false,
+            false,
         );
         assert!(!append_sub.contains("Act as an orchestrator by default"));
+        assert!(!append_sub.contains("session_remember"));
+    }
+
+    #[test]
+    fn detects_compaction_request_and_extracts_summary_snippet() {
+        let delta = vec![Message {
+            role: "user".to_string(),
+            content: MessageContent::Text(
+                "Your task is to create a detailed summary of the conversation so far, paying close attention to the user's explicit requests. Wrap your scratchpad in <analysis> and final result in <summary>."
+                    .to_string(),
+            ),
+        }];
+        assert!(is_compaction_request(
+            &delta,
+            "You are a helpful AI assistant tasked with summarizing conversations.",
+            true
+        ));
+
+        let normal_delta = vec![Message {
+            role: "user".to_string(),
+            content: MessageContent::Text("Check git status".to_string()),
+        }];
+        assert!(!is_compaction_request(
+            &normal_delta,
+            "You are Claude Code.",
+            false
+        ));
+
+        let raw_response = "<analysis>\nInternal reasoning that Claude Code strips.\n</analysis>\n<summary>\n1. Primary Request and Intent:\nRefactor auth flow and remove temporary worktree /tmp/wt-44 once PR #44 merges.\n</summary>";
+        let snippet = extract_compaction_summary_snippet(raw_response).unwrap();
+        assert!(snippet.starts_with("1. Primary Request and Intent:"));
+        assert!(!snippet.contains("Internal reasoning"));
+        assert!(snippet.contains("/tmp/wt-44"));
     }
 
     #[test]

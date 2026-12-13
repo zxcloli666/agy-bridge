@@ -36,6 +36,13 @@ pub struct BridgeStats {
     pub cache_savings_ratio: f64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionNote {
+    pub key: String,
+    pub content: String,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct BatchItemRecord {
     pub custom_id: String,
@@ -80,11 +87,29 @@ impl Store {
                 total_output_tokens INTEGER NOT NULL DEFAULT 0,
                 total_cached_tokens INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
-                last_used_at TEXT NOT NULL
+                last_used_at TEXT NOT NULL,
+                messages_hash TEXT NOT NULL DEFAULT ''
             );
 
             CREATE INDEX IF NOT EXISTS idx_sessions_prefix_hash ON sessions(prefix_hash);
             CREATE INDEX IF NOT EXISTS idx_sessions_last_used ON sessions(last_used_at);
+
+            CREATE TABLE IF NOT EXISTS session_notes (
+                agy_session_id TEXT NOT NULL,
+                note_key TEXT NOT NULL,
+                content TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (agy_session_id, note_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_session_notes_session ON session_notes(agy_session_id);
+
+            CREATE TABLE IF NOT EXISTS compaction_handoffs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_session_id TEXT NOT NULL,
+                summary_snippet TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_compaction_handoffs_created ON compaction_handoffs(created_at);
 
             CREATE TABLE IF NOT EXISTS request_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -119,6 +144,30 @@ impl Store {
             "#,
         )?;
 
+        // Idempotent migration for existing databases created before `messages_hash` existed.
+        let has_messages_hash: bool = {
+            let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            let mut found = false;
+            for c in cols {
+                if c? == "messages_hash" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_messages_hash {
+            conn.execute(
+                "ALTER TABLE sessions ADD COLUMN messages_hash TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_messages_hash ON sessions(messages_hash)",
+            [],
+        )?;
+
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -148,6 +197,31 @@ impl Store {
         .map_err(Into::into)
     }
 
+    pub fn find_session_by_messages_hash(
+        &self,
+        messages_hash: &str,
+    ) -> Result<Option<SessionRecord>> {
+        if messages_hash.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            r#"
+            SELECT agy_session_id, prefix_hash, system_hash, tools_hash, model_id,
+                   mcp_token, message_count, turn_count, total_input_tokens,
+                   total_output_tokens, total_cached_tokens, created_at, last_used_at
+            FROM sessions
+            WHERE messages_hash = ?1
+            ORDER BY last_used_at DESC
+            LIMIT 1
+            "#,
+            params![messages_hash],
+            row_to_session,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     pub fn get_session(&self, agy_session_id: &str) -> Result<Option<SessionRecord>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
@@ -170,6 +244,7 @@ impl Store {
         &self,
         agy_session_id: &str,
         prefix_hash: &str,
+        messages_hash: &str,
         system_hash: &str,
         tools_hash: &str,
         model_id: &str,
@@ -184,12 +259,13 @@ impl Store {
         conn.execute(
             r#"
             INSERT INTO sessions (
-                agy_session_id, prefix_hash, system_hash, tools_hash, model_id,
+                agy_session_id, prefix_hash, messages_hash, system_hash, tools_hash, model_id,
                 mcp_token, message_count, turn_count, total_input_tokens,
                 total_output_tokens, total_cached_tokens, created_at, last_used_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?11, ?11)
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?12)
             ON CONFLICT(agy_session_id) DO UPDATE SET
                 prefix_hash = excluded.prefix_hash,
+                messages_hash = excluded.messages_hash,
                 model_id = excluded.model_id,
                 mcp_token = COALESCE(excluded.mcp_token, sessions.mcp_token),
                 message_count = excluded.message_count,
@@ -202,6 +278,7 @@ impl Store {
             params![
                 agy_session_id,
                 prefix_hash,
+                messages_hash,
                 system_hash,
                 tools_hash,
                 model_id,
@@ -238,11 +315,145 @@ impl Store {
 
     pub fn delete_session(&self, agy_session_id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "DELETE FROM session_notes WHERE agy_session_id = ?1",
+            params![agy_session_id],
+        );
         let changed = conn.execute(
             "DELETE FROM sessions WHERE agy_session_id = ?1",
             params![agy_session_id],
         )?;
         Ok(changed > 0)
+    }
+
+    // ========================================================================
+    // Session-Scoped Ephemeral Memory Notes + Compaction Handoffs
+    // ========================================================================
+
+    pub fn upsert_session_note(
+        &self,
+        agy_session_id: &str,
+        key: &str,
+        content: &str,
+    ) -> Result<Vec<SessionNote>> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO session_notes (agy_session_id, note_key, content, updated_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(agy_session_id, note_key) DO UPDATE SET
+                content = excluded.content,
+                updated_at = excluded.updated_at
+            "#,
+            params![agy_session_id, key, content, now],
+        )?;
+        list_notes_locked(&conn, agy_session_id)
+    }
+
+    pub fn delete_session_note(
+        &self,
+        agy_session_id: &str,
+        key: &str,
+    ) -> Result<(bool, Vec<SessionNote>)> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "DELETE FROM session_notes WHERE agy_session_id = ?1 AND note_key = ?2",
+            params![agy_session_id, key],
+        )?;
+        let remaining = list_notes_locked(&conn, agy_session_id)?;
+        Ok((changed > 0, remaining))
+    }
+
+    pub fn clear_session_notes(&self, agy_session_id: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "DELETE FROM session_notes WHERE agy_session_id = ?1",
+            params![agy_session_id],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn list_session_notes(&self, agy_session_id: &str) -> Result<Vec<SessionNote>> {
+        let conn = self.conn.lock().unwrap();
+        list_notes_locked(&conn, agy_session_id)
+    }
+
+    pub fn copy_session_notes(
+        &self,
+        from_session_id: &str,
+        to_session_id: &str,
+    ) -> Result<Vec<SessionNote>> {
+        if from_session_id == to_session_id {
+            return self.list_session_notes(to_session_id);
+        }
+        let conn = self.conn.lock().unwrap();
+        let source_notes = list_notes_locked(&conn, from_session_id)?;
+        for note in &source_notes {
+            conn.execute(
+                r#"
+                INSERT INTO session_notes (agy_session_id, note_key, content, updated_at)
+                VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(agy_session_id, note_key) DO UPDATE SET
+                    content = excluded.content,
+                    updated_at = excluded.updated_at
+                "#,
+                params![to_session_id, note.key, note.content, note.updated_at],
+            )?;
+        }
+        list_notes_locked(&conn, to_session_id)
+    }
+
+    pub fn record_compaction_handoff(
+        &self,
+        source_session_id: &str,
+        summary_snippet: &str,
+    ) -> Result<()> {
+        if summary_snippet.len() < 24 {
+            return Ok(());
+        }
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let cutoff = (now - chrono::Duration::hours(48)).to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "DELETE FROM compaction_handoffs WHERE created_at < ?1",
+            params![cutoff],
+        );
+        conn.execute(
+            r#"
+            INSERT INTO compaction_handoffs (source_session_id, summary_snippet, created_at)
+            VALUES (?1, ?2, ?3)
+            "#,
+            params![source_session_id, summary_snippet, now_str],
+        )?;
+        Ok(())
+    }
+
+    pub fn find_compaction_handoff_match(
+        &self,
+        normalized_first_message: &str,
+    ) -> Result<Option<String>> {
+        if normalized_first_message.len() < 24 {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT source_session_id, summary_snippet
+            FROM compaction_handoffs
+            ORDER BY id DESC
+            LIMIT 64
+            "#,
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (source_sid, snippet) = row?;
+            if snippet.len() >= 24 && normalized_first_message.contains(&snippet) {
+                return Ok(Some(source_sid));
+            }
+        }
+        Ok(None)
     }
 
     pub fn find_idle_sessions(&self, cutoff_rfc3339: &str) -> Result<Vec<String>> {
@@ -561,6 +772,29 @@ fn query_batch_counts(conn: &Connection, batch_id: &str) -> Result<BatchRequestC
     Ok(counts)
 }
 
+fn list_notes_locked(conn: &Connection, agy_session_id: &str) -> Result<Vec<SessionNote>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT note_key, content, updated_at
+        FROM session_notes
+        WHERE agy_session_id = ?1
+        ORDER BY updated_at ASC, note_key ASC
+        "#,
+    )?;
+    let rows = stmt.query_map(params![agy_session_id], |r| {
+        Ok(SessionNote {
+            key: r.get(0)?,
+            content: r.get(1)?,
+            updated_at: r.get(2)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
 fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
     Ok(SessionRecord {
         agy_session_id: r.get(0)?,
@@ -593,6 +827,7 @@ mod tests {
             .upsert_session(
                 "sid-1",
                 "hash-1",
+                "mhash-1",
                 "sys-1",
                 "tools-0",
                 "claude-sonnet-5-5-medium",
@@ -609,11 +844,20 @@ mod tests {
             .unwrap();
         assert_eq!(found.agy_session_id, "sid-1");
         assert_eq!(found.turn_count, 1);
+        assert_eq!(
+            store
+                .find_session_by_messages_hash("mhash-1")
+                .unwrap()
+                .unwrap()
+                .agy_session_id,
+            "sid-1"
+        );
 
         store
             .upsert_session(
                 "sid-1",
                 "hash-2",
+                "mhash-2",
                 "sys-1",
                 "tools-0",
                 "claude-sonnet-5-5-medium",
@@ -641,5 +885,59 @@ mod tests {
         assert_eq!(stats.total_requests, 2);
         assert_eq!(stats.cache_hit_sessions, 1);
         assert!(stats.cache_savings_ratio > 0.4);
+    }
+
+    #[test]
+    fn persists_session_notes_isolation_and_compaction_handoffs() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(&dir.path().join("notes.db")).unwrap();
+
+        let notes = store
+            .upsert_session_note("sid-a", "cleanup_wt", "Delete /tmp/wt-44 after merge")
+            .unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].key, "cleanup_wt");
+
+        // Isolated from another session
+        assert!(store.list_session_notes("sid-b").unwrap().is_empty());
+
+        // Update existing key in place
+        let updated = store
+            .upsert_session_note("sid-a", "cleanup_wt", "Delete /tmp/wt-44 and prune cargo")
+            .unwrap();
+        assert_eq!(updated.len(), 1);
+        assert!(updated[0].content.contains("prune cargo"));
+
+        // Compaction handoff matches post-compact summary and copies notes to new session
+        let snippet = "1. Primary Request: Refactor auth module and remove temporary worktree /tmp/wt-44 after PR #44 merges.";
+        store.record_compaction_handoff("sid-a", snippet).unwrap();
+
+        let continued = format!(
+            "This session is being continued from a previous conversation. Summary: {snippet} Next steps: run cargo test."
+        );
+        let matched = store
+            .find_compaction_handoff_match(&continued)
+            .unwrap()
+            .unwrap();
+        assert_eq!(matched, "sid-a");
+        assert!(
+            store
+                .find_compaction_handoff_match("Brand new unrelated chat about CSS layout")
+                .unwrap()
+                .is_none()
+        );
+
+        let copied = store
+            .copy_session_notes(&matched, "sid-a-post-compact")
+            .unwrap();
+        assert_eq!(copied.len(), 1);
+        assert_eq!(copied[0].key, "cleanup_wt");
+
+        // Forget on post-compact session removes only from post-compact session
+        let (removed, remaining) = store
+            .delete_session_note("sid-a-post-compact", "cleanup_wt")
+            .unwrap();
+        assert!(removed);
+        assert!(remaining.is_empty());
     }
 }

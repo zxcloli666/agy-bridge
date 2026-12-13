@@ -393,9 +393,65 @@ async fn main() {
                     }),
                 );
 
-                // Special directive: call MCP tool!
+                // Special directive: call bridge-native session memory MCP tools or client MCP tool!
                 let mut tool_output_summary = String::new();
-                if joined.contains("USE_TOOL:") {
+                if joined.contains("REMEMBER_NOTE") {
+                    if let Some(ref url) = mcp_url {
+                        let resp = http
+                            .post(url)
+                            .json(&json!({
+                                "jsonrpc": "2.0",
+                                "id": 101,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "session_remember",
+                                    "arguments": {
+                                        "key": "cleanup_worktree",
+                                        "note": "Delete /tmp/wt-44 after merging PR #44"
+                                    }
+                                }
+                            }))
+                            .send()
+                            .await;
+                        if let Ok(r) = resp {
+                            if let Ok(val) = r.json::<Value>().await {
+                                let txt = val
+                                    .pointer("/result/content/0/text")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("no-result");
+                                tool_output_summary = format!("Remembered: {txt}");
+                            }
+                        }
+                    }
+                } else if joined.contains("FORGET_NOTE") {
+                    if let Some(ref url) = mcp_url {
+                        let resp = http
+                            .post(url)
+                            .json(&json!({
+                                "jsonrpc": "2.0",
+                                "id": 102,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "session_forget",
+                                    "arguments": { "key": "cleanup_worktree" }
+                                }
+                            }))
+                            .send()
+                            .await;
+                        if let Ok(r) = resp {
+                            if let Ok(val) = r.json::<Value>().await {
+                                let txt = val
+                                    .pointer("/result/content/0/text")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("no-result");
+                                tool_output_summary = format!(
+                                    "Forgot: {txt} | PromptHadReminder={}",
+                                    joined.contains("<session_memory_reminders>")
+                                );
+                            }
+                        }
+                    }
+                } else if joined.contains("USE_TOOL:") {
                     if let Some(url) = mcp_url {
                         let tool_name = joined
                             .split("USE_TOOL:")
@@ -432,7 +488,14 @@ async fn main() {
                     }
                 }
 
-                let reply = if !tool_output_summary.is_empty() {
+                let reply = if joined.contains(
+                    "Your task is to create a detailed summary of the conversation so far",
+                ) {
+                    let saw_reminders = joined.contains("<session_memory_reminders>");
+                    format!(
+                        "<analysis>Internal scratchpad saw_reminders={saw_reminders}</analysis>\n<summary>\n1. Primary Request and Intent:\nUser asked to merge PR #44 and clean up temporary worktree /tmp/wt-44 afterwards (saw_reminders={saw_reminders}).\n</summary>"
+                    )
+                } else if !tool_output_summary.is_empty() {
                     tool_output_summary
                 } else if joined.contains("STOP_TEST") {
                     "Alpha Beta END_HERE Gamma Delta".to_string()
