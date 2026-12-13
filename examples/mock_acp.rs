@@ -26,6 +26,60 @@ fn write_msg(out: &mut impl Write, val: &Value) {
 
 #[tokio::main]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("usage") {
+        let payload = json!({
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "response": "Gemini Models\tWeekly Limit Remaining\t92%\t2026-12-19T21:57:21Z\n",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "description": "Mock Antigravity quota groups.",
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "description": "Gemini 4 family",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "description": "Weekly mock quota",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.925,
+                                    "reset_time": "2030-01-01T00:00:00Z"
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "description": "5h mock quota",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.80,
+                                    "reset_time": "2030-01-01T00:00:00Z"
+                                }
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "description": "3P models",
+                            "buckets": [
+                                {
+                                    "id": "3p-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "description": "3p 5h mock quota",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.98,
+                                    "reset_time": "2030-01-01T00:00:00Z"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        println!("{payload}");
+        return;
+    }
+
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let http = reqwest::Client::new();

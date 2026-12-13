@@ -27,6 +27,7 @@ use crate::anthropic::types::{
 use crate::config::Config;
 use crate::mcp::{IncomingToolCall, McpRegistry, McpToolResult};
 use crate::store::Store;
+use crate::usage::UsageCache;
 
 /// Events delivered from a running ACP turn to the HTTP streaming/non-streaming handler.
 #[derive(Debug, Clone)]
@@ -246,6 +247,7 @@ pub struct BridgeEngine {
     pub mcp: Arc<McpRegistry>,
     pub store: Arc<Store>,
     pub mapper: Arc<ModelMapper>,
+    pub usage_cache: Arc<UsageCache>,
     http_client: reqwest::Client,
     concurrency: Arc<Semaphore>,
     /// Per-ACP-session mutex so concurrent requests on the same session serialize cleanly.
@@ -285,12 +287,17 @@ impl BridgeEngine {
             .expect("Failed to construct reqwest client");
         let port = config.port;
         let max_conc = config.max_concurrency;
+        let usage_cache = Arc::new(UsageCache::new(
+            config.agy_bin.clone(),
+            config.usage_cache_ttl,
+        ));
         Self {
             config,
             acp,
             mcp,
             store,
             mapper,
+            usage_cache,
             http_client,
             concurrency: Arc::new(Semaphore::new(max_conc)),
             session_locks: DashMap::new(),

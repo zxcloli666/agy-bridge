@@ -376,7 +376,114 @@ curl -s https://ai.yourdomain.com/v1/messages \
 
 ---
 
-## 6. Getting 85–95%+ KV-Cache Hits in Your App
+## 6. Account Quota & Grafana / Prometheus Monitoring (`GET /usage`, `GET /metrics`)
+
+`agy-bridge` exposes dedicated non-Anthropic monitoring endpoints backed by `agy usage --json` + live SQLite bridge telemetry. Both endpoints respect `AGY_BRIDGE_API_KEY` (`Authorization: Bearer ...` or `x-api-key`) and cache quota probes in memory (single-flight, default `AGY_BRIDGE_USAGE_CACHE_SECS=60`) so frequent scrapes never hammer Google's backend.
+
+| Endpoint | Format | Notes |
+| --- | --- | --- |
+| `GET /usage` *(alias `/v1/bridge/usage`)* | JSON | Full quota groups, flat `buckets` map (easy JSONPath for Grafana Infinity), live countdowns (`reset_in_seconds`), and bridge stats. Pass `?refresh=true` to bypass TTL cache, or `?format=prometheus` for Prometheus text format. |
+| `GET /metrics` | Prometheus (`text/plain; version=0.0.4`) | Direct scrape endpoint for Prometheus → Grafana dashboards & alerts. Always returns `200 OK` with `agy_quota_scrape_success 0/1` plus bridge counters. |
+
+### JSON Example (`GET /usage`)
+
+```bash
+curl -s https://ai.yourdomain.com/usage \
+  -H "Authorization: Bearer sk-agy-your-secret-key"
+```
+
+```json
+{
+  "fetched_at": "2026-12-13T02:50:00Z",
+  "cached": false,
+  "cache_ttl_seconds": 60,
+  "description": "Within each group, models share a weekly limit and a 5-hour limit...",
+  "groups": [
+    {
+      "name": "Gemini Models",
+      "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen...",
+      "buckets": [
+        {
+          "id": "gemini-weekly",
+          "name": "Weekly Limit Remaining",
+          "window": "weekly",
+          "remaining_fraction": 0.92488,
+          "remaining_percent": 92.49,
+          "used_percent": 7.51,
+          "reset_time": "2026-12-19T21:57:21Z",
+          "reset_timestamp_seconds": 1797717441,
+          "reset_in_seconds": 587241,
+          "description": "You have used some of your weekly limit..."
+        }
+      ]
+    }
+  ],
+  "buckets": {
+    "gemini-weekly": { "group": "Gemini Models", "window": "weekly", "remaining_fraction": 0.92488, "remaining_percent": 92.49, "used_percent": 7.51, "reset_time": "2026-12-19T21:57:21Z", "reset_timestamp_seconds": 1797717441, "reset_in_seconds": 587241 },
+    "gemini-5h": { "group": "Gemini Models", "window": "5h", "remaining_fraction": 0.79528, "remaining_percent": 79.53, "used_percent": 20.47, "reset_time": "2026-12-13T03:29:25Z", "reset_timestamp_seconds": 1797132565, "reset_in_seconds": 2365 },
+    "3p-weekly": { "group": "Claude and GPT models", "window": "weekly", "remaining_fraction": 0.60145, "remaining_percent": 60.15, "used_percent": 39.85, "reset_time": "2026-12-18T14:35:01Z", "reset_timestamp_seconds": 1797604501, "reset_in_seconds": 474301 },
+    "3p-5h": { "group": "Claude and GPT models", "window": "5h", "remaining_fraction": 0.98005, "remaining_percent": 98.0, "used_percent": 2.0, "reset_time": "2026-12-13T04:06:18Z", "reset_timestamp_seconds": 1797134778, "reset_in_seconds": 4578 }
+  },
+  "bridge": {
+    "uptime_seconds": 3600,
+    "agy_alive": true,
+    "agy_restarts": 0,
+    "total_requests": 420,
+    "cache_hit_sessions": 380,
+    "active_sessions_stored": 15,
+    "cache_savings_ratio": 0.89,
+    "total_input_tokens": 1200000,
+    "total_output_tokens": 85000,
+    "total_cached_read_tokens": 9800000
+  }
+}
+```
+
+### Connect to Prometheus & Grafana
+
+Add a scrape job in `prometheus.yml`:
+
+```yaml
+scrape_configs:
+  - job_name: agy-bridge
+    scrape_interval: 60s
+    metrics_path: /metrics
+    scheme: https
+    authorization:
+      type: Bearer
+      credentials: "sk-agy-your-secret-key"
+    static_configs:
+      - targets: ["ai.yourdomain.com"]
+```
+
+Ready-to-use **PromQL** queries for Grafana panels & alerts:
+
+- **Quota Remaining % (Stat / Gauge panel):**
+  ```promql
+  agy_quota_remaining_percent
+  ```
+- **Alert when 5-hour quota drops below 15%:**
+  ```promql
+  agy_quota_remaining_percent{window="5h"} < 15
+  ```
+- **Time until reset (seconds):**
+  ```promql
+  agy_quota_reset_in_seconds{bucket="gemini-5h"}
+  ```
+- **KV-Cache Hit Ratio %:**
+  ```promql
+  agy_bridge_cache_savings_ratio * 100
+  ```
+- **Token throughput (tokens/sec):**
+  ```promql
+  rate(agy_bridge_tokens_total[5m])
+  ```
+
+*(Using Grafana **Infinity / JSON** datasource without Prometheus? Point it at `GET https://ai.yourdomain.com/usage` and query `$.buckets["gemini-5h"].remaining_percent`, `$.buckets["3p-5h"].remaining_percent`, or `$.groups[*].buckets[*]`.)*
+
+---
+
+## 7. Getting 85–95%+ KV-Cache Hits in Your App
 
 `agy-bridge` automatically hashes your conversation prefix and sends **only the new delta message** to the warm ACP session. To maximize cache hits in your own app:
 

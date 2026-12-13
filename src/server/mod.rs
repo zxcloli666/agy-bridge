@@ -67,6 +67,9 @@ pub fn build_router(engine: Arc<BridgeEngine>) -> Router {
             post(post_cancel_batch),
         )
         .route("/v1/complete", post(post_legacy_complete))
+        .route("/usage", get(get_usage))
+        .route("/v1/bridge/usage", get(get_usage))
+        .route("/metrics", get(get_metrics))
         .route("/v1/bridge/stats", get(get_bridge_stats))
         .route("/v1/bridge/sessions", get(get_bridge_sessions))
         .route(
@@ -1098,6 +1101,123 @@ async fn get_ready(State(state): State<AppState>) -> Response {
         )
             .into_response(),
     }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UsageQuery {
+    #[serde(default)]
+    refresh: Option<bool>,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+async fn get_usage(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<UsageQuery>,
+) -> Result<Response, ApiError> {
+    let force_refresh = query.refresh.unwrap_or(false);
+    let wants_prom = query
+        .format
+        .as_deref()
+        .map(|f| {
+            matches!(
+                f.to_ascii_lowercase().as_str(),
+                "prometheus" | "prom" | "text"
+            )
+        })
+        .unwrap_or(false)
+        || headers
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .map(|a| a.contains("version=0.0.4") || a.contains("application/openmetrics-text"))
+            .unwrap_or(false);
+
+    if wants_prom {
+        return Ok(render_prometheus_response(&state, force_refresh).await);
+    }
+
+    let (snapshot, cached) = state
+        .engine
+        .usage_cache
+        .get(force_refresh)
+        .await
+        .map_err(|e| {
+            ApiError::overloaded(format!("Failed to fetch Antigravity quota usage: {e}"))
+        })?;
+
+    let stats = state
+        .engine
+        .store
+        .stats()
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let body = json!({
+        "fetched_at": snapshot.fetched_at,
+        "cached": cached,
+        "cache_ttl_seconds": state.engine.usage_cache.ttl_seconds(),
+        "description": snapshot.description,
+        "groups": snapshot.groups,
+        "buckets": snapshot.buckets,
+        "bridge": {
+            "uptime_seconds": state.started_at.elapsed().as_secs(),
+            "agy_alive": state.engine.acp.is_healthy().await,
+            "agy_restarts": state.engine.acp.restart_count(),
+            "total_requests": stats.total_requests,
+            "cache_hit_sessions": stats.cache_hit_sessions,
+            "active_sessions_stored": stats.active_sessions_stored,
+            "cache_savings_ratio": stats.cache_savings_ratio,
+            "total_input_tokens": stats.total_input_tokens,
+            "total_output_tokens": stats.total_output_tokens,
+            "total_cached_read_tokens": stats.total_cached_read_tokens,
+        }
+    });
+
+    Ok((StatusCode::OK, Json(body)).into_response())
+}
+
+async fn get_metrics(State(state): State<AppState>, Query(query): Query<UsageQuery>) -> Response {
+    render_prometheus_response(&state, query.refresh.unwrap_or(false)).await
+}
+
+async fn render_prometheus_response(state: &AppState, force_refresh: bool) -> Response {
+    let (quota_opt, scrape_ok) = match state.engine.usage_cache.get(force_refresh).await {
+        Ok((snap, _)) => (Some(snap), true),
+        Err(e) => {
+            warn!(error = %e, "Quota scrape failed during Prometheus metrics export");
+            (None, false)
+        }
+    };
+    let stats = state
+        .engine
+        .store
+        .stats()
+        .unwrap_or(crate::store::BridgeStats {
+            total_requests: 0,
+            cache_hit_sessions: 0,
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            total_cached_read_tokens: 0,
+            active_sessions_stored: 0,
+            cache_savings_ratio: 0.0,
+        });
+    let body = crate::usage::render_prometheus_metrics(
+        quota_opt.as_ref(),
+        scrape_ok,
+        &stats,
+        state.started_at.elapsed().as_secs(),
+        state.engine.acp.is_healthy().await,
+        state.engine.acp.restart_count(),
+    );
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
 }
 
 async fn get_bridge_stats(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {

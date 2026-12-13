@@ -16,7 +16,7 @@ Anthropic Claude API–compatible HTTP server written in **100% Rust** that prox
   - `GET /v1/models` & `GET /v1/models/{model_id}`
   - `POST/GET/DELETE /v1/messages/batches`, `GET /v1/messages/batches/{id}/results`, `POST /v1/messages/batches/{id}/cancel`
   - `POST /v1/complete` (legacy completions)
-  - `GET /health`, `GET /ready`, `GET /v1/bridge/stats`, `GET/DELETE /v1/bridge/sessions`
+  - `GET /health`, `GET /ready`, `GET /usage` (JSON + `?format=prometheus`), `GET /metrics` (Prometheus), `GET /v1/bridge/stats`, `GET/DELETE /v1/bridge/sessions`
 - **All Anthropic Features Supported**:
   - **Multimodal Vision**: Base64 and remote URL `image` blocks (`png`, `jpeg`, `webp`, `gif`) passed natively via ACP.
   - **Documents**: PDF (`application/pdf` base64/URL), plain text, and nested content `document` blocks passed via ACP embedded resources.

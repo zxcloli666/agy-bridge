@@ -22,6 +22,7 @@ pub struct Config {
     pub sse_ping_interval: Duration,
     pub max_body_bytes: usize,
     pub request_timeout: Option<Duration>,
+    pub usage_cache_ttl: Duration,
     pub check_updates: bool,
 }
 
@@ -123,6 +124,11 @@ impl Config {
             })
             .unwrap_or(Some(Duration::from_secs(600)));
 
+        let usage_cache_secs = std::env::var("AGY_BRIDGE_USAGE_CACHE_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(60);
+
         let check_updates = std::env::var("AGY_BRIDGE_CHECK_UPDATES")
             .ok()
             .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
@@ -147,6 +153,7 @@ impl Config {
             sse_ping_interval: Duration::from_secs(sse_ping_secs),
             max_body_bytes: max_body_mb * 1024 * 1024,
             request_timeout,
+            usage_cache_ttl: Duration::from_secs(usage_cache_secs),
             check_updates,
         })
     }

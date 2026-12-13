@@ -6,3 +6,4 @@ pub mod mcp;
 pub mod server;
 pub mod store;
 pub mod updater;
+pub mod usage;

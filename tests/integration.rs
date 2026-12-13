@@ -76,6 +76,7 @@ impl TestServer {
             sse_ping_interval: Duration::from_secs(5),
             max_body_bytes: 10 * 1024 * 1024,
             request_timeout: Some(Duration::from_secs(30)),
+            usage_cache_ttl: Duration::from_secs(60),
             check_updates: false,
         });
 
@@ -715,4 +716,96 @@ async fn test_rate_limit_detection_headers_and_sse_error() {
         !sse_text.contains("content_block_delta"),
         "Rate-limit text must not be emitted as normal assistant text_delta:\n{sse_text}"
     );
+}
+
+#[tokio::test]
+async fn test_usage_json_and_prometheus_metrics() {
+    let srv = TestServer::start(Some("secret-metrics-key".to_string())).await;
+
+    // 1. Auth enforced on /usage and /metrics when AGY_BRIDGE_API_KEY is configured
+    let unauth = srv
+        .client
+        .get(format!("{}/usage", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    // 2. First GET /usage returns fresh JSON with groups, flat buckets, and bridge stats
+    let r1 = srv
+        .client
+        .get(format!("{}/usage", srv.base_url))
+        .header("authorization", "Bearer secret-metrics-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    let b1: Value = r1.json().await.unwrap();
+    assert_eq!(b1["cached"], false);
+    assert_eq!(b1["cache_ttl_seconds"], 60);
+    assert_eq!(b1["groups"].as_array().unwrap().len(), 2);
+    assert_eq!(b1["buckets"]["gemini-weekly"]["remaining_percent"], 92.5);
+    assert_eq!(b1["buckets"]["gemini-5h"]["remaining_percent"], 80.0);
+    assert_eq!(b1["buckets"]["3p-5h"]["remaining_percent"], 98.0);
+    assert_eq!(b1["bridge"]["agy_alive"], true);
+
+    // 3. Second GET /usage hits TTL cache
+    let r2 = srv
+        .client
+        .get(format!("{}/v1/bridge/usage", srv.base_url))
+        .header("x-api-key", "secret-metrics-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    let b2: Value = r2.json().await.unwrap();
+    assert_eq!(b2["cached"], true);
+
+    // 4. ?refresh=true bypasses cache
+    let r3 = srv
+        .client
+        .get(format!("{}/usage?refresh=true", srv.base_url))
+        .header("x-api-key", "secret-metrics-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), 200);
+    let b3: Value = r3.json().await.unwrap();
+    assert_eq!(b3["cached"], false);
+
+    // 5. GET /metrics and GET /usage?format=prometheus return Prometheus exposition format
+    let prom_resp = srv
+        .client
+        .get(format!("{}/metrics", srv.base_url))
+        .header("authorization", "Bearer secret-metrics-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prom_resp.status(), 200);
+    assert!(
+        prom_resp
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("text/plain")
+    );
+    let prom = prom_resp.text().await.unwrap();
+    assert!(prom.contains("agy_quota_scrape_success 1"));
+    assert!(prom.contains(
+        r#"agy_quota_remaining_percent{group="Gemini Models",bucket="gemini-5h",window="5h"} 80.00"#
+    ));
+    assert!(prom.contains("agy_bridge_up 1"));
+
+    let prom_alias = srv
+        .client
+        .get(format!("{}/usage?format=prometheus", srv.base_url))
+        .header("x-api-key", "secret-metrics-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prom_alias.status(), 200);
+    let prom_alias_text = prom_alias.text().await.unwrap();
+    assert!(prom_alias_text.contains("agy_quota_remaining_ratio{"));
 }
