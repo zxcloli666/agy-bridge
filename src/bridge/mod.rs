@@ -451,7 +451,7 @@ impl BridgeEngine {
                             mcp_res.content.push(json!({
                                 "type": "text",
                                 "text": format!(
-                                    "\n\n<user_message_during_tool_execution>\nThe user sent the following message while this tool was running. Read it carefully and prioritize addressing or following it immediately:\n{combined}\n</user_message_during_tool_execution>"
+                                    "\n\n<user_message_during_tool_execution>\nThe user sent the following message while you were working. Before calling any further tools, immediately emit one brief natural acknowledgment sentence in the user's language confirming you saw it (e.g. that you'll handle/check it right now or right after finishing the current step), or answer directly if no tools are needed:\n{combined}\n</user_message_during_tool_execution>"
                                 )
                             }));
                         }
@@ -1897,8 +1897,14 @@ fn build_bridge_system_prompt(
                 .map(|t| t.name.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
+            let is_structured_json = output_config.and_then(|c| c.format.as_ref()).is_some();
+            let pacing_rule = if is_structured_json {
+                ""
+            } else {
+                " Before the very first tool call on a new user task, emit one brief natural acknowledgment sentence in the user's language confirming what you are about to do so the user knows you started. If the user sends a message mid-task, acknowledge it in one brief sentence before calling further tools (or answer immediately if no tools are needed). After that, do NOT narrate routine or individual tool calls — only emit a brief 1-sentence update at a major milestone or blocker. When the user asks a direct question that needs no tools, answer immediately in plain text."
+            };
             short_append.push(format!(
-                "API Bridge Mode: Follow `<system_instructions>` as your primary persona. NEVER call any built-in Antigravity tools (no read_file, write_file, edit_file, run_command, list_dir, find_by_name, grep_search, search_web, read_url_content, invoke_subagent, run_workflow, swarm, update_steps, schedule, or ask_question). Only call client tools via MCP server `{srv}` ({names}). Do NOT narrate routine or individual tool calls; only emit a brief 1-sentence update when finishing a major milestone, hitting an important finding/blocker, or changing direction. When the user asks a direct question that needs no tools, answer immediately in plain text."
+                "API Bridge Mode: Follow `<system_instructions>` as your primary persona. NEVER call any built-in Antigravity tools (no read_file, write_file, edit_file, run_command, list_dir, find_by_name, grep_search, search_web, read_url_content, invoke_subagent, run_workflow, swarm, update_steps, schedule, or ask_question). Only call client tools via MCP server `{srv}` ({names}).{pacing_rule}"
             ));
         }
     }
