@@ -206,6 +206,40 @@ async fn main() {
                     }),
                 );
             }
+            "session/fork" => {
+                let parent_sid = params
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let fork_sid = Uuid::new_v4().to_string();
+                let forked = if let Some(parent) = sessions.get(parent_sid) {
+                    MockSession {
+                        model: parent.model.clone(),
+                        thought_level: parent.thought_level.clone(),
+                        system_prompt: parent.system_prompt.clone(),
+                        turns: parent.turns.clone(),
+                        mcp_url: None,
+                    }
+                } else {
+                    MockSession {
+                        model: "claude-sonnet-5-5-medium".to_string(),
+                        thought_level: "medium".to_string(),
+                        system_prompt: String::new(),
+                        turns: Vec::new(),
+                        mcp_url: None,
+                    }
+                };
+                let (m, tl) = (forked.model.clone(), forked.thought_level.clone());
+                sessions.insert(fork_sid.clone(), forked);
+                write_msg(
+                    &mut stdout,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": session_payload(&fork_sid, &m, &tl)
+                    }),
+                );
+            }
             "session/set_config_option" => {
                 let sid = params
                     .get("sessionId")

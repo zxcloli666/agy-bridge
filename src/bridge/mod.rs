@@ -62,6 +62,10 @@ struct TurnBroker {
     /// Accumulated assistant content for updating SQLite prefix hash upon completion.
     acc_text: Mutex<String>,
     acc_tool_uses: Mutex<Vec<IncomingToolCall>>,
+    /// True for throwaway side-requests (e.g. Claude Desktop `[SUGGESTION MODE]`) whose
+    /// forked/temporary ACP session must never overwrite SQLite prefix hashes and should
+    /// be closed immediately when the turn finishes.
+    ephemeral: bool,
 }
 
 impl TurnBroker {
@@ -71,6 +75,7 @@ impl TurnBroker {
         system_hash: String,
         tools_hash: String,
         mcp_token: Option<String>,
+        ephemeral: bool,
     ) -> Self {
         Self {
             agy_session_id,
@@ -84,6 +89,7 @@ impl TurnBroker {
             completed: AtomicBool::new(false),
             acc_text: Mutex::new(String::new()),
             acc_tool_uses: Mutex::new(Vec::new()),
+            ephemeral,
         }
     }
 
@@ -160,10 +166,10 @@ impl ActiveTurnStream {
         let duration_ms = self.started_at.elapsed().as_millis() as u64;
         let cached = usage.cache_read_input_tokens.unwrap_or(0);
 
-        // NEVER persist a mid-tool-call suspended session as a resumable prefix in SQLite!
-        // The ACP turn is still parked waiting for `tool_result`; only persist once the
-        // ACP turn completes cleanly (e.g., EndTurn / StopSequence / MaxTokens).
-        if stop_reason != StopReason::ToolUse {
+        // NEVER persist a mid-tool-call suspended session OR an ephemeral throwaway turn
+        // (such as Claude Desktop's automatic `[SUGGESTION MODE]` side-request) as a
+        // resumable prefix in SQLite!
+        if stop_reason != StopReason::ToolUse && !self.broker.ephemeral {
             let mut updated_msgs = self.request_messages.clone();
             let blocks: Vec<ContentBlock> = assistant_blocks
                 .iter()
@@ -565,6 +571,13 @@ impl BridgeEngine {
         let prefix_msgs = &req.messages[..split_idx];
         let delta_msgs = &req.messages[split_idx..];
 
+        // Claude Desktop fires an automatic `[SUGGESTION MODE: ...]` request ~45ms after every
+        // EndTurn on top of the main conversation. If we mutated the main warm ACP session for
+        // that throwaway suggestion, it would poison SQLite's `prefix_hash` and force a massive
+        // cold-start bootstrap on the user's real next message. Instead, fork the warm session
+        // (preserving KV-cache!) and close the ephemeral fork right after the turn finishes.
+        let is_ephemeral = is_ephemeral_suggestion_request(delta_msgs);
+
         let mut reused_session: Option<(
             String,
             Option<String>,
@@ -596,13 +609,34 @@ impl BridgeEngine {
                         .await
                         .is_ok()
                     {
-                        info!(
-                            session_id = %rec.agy_session_id,
-                            prefix_msgs = prefix_msgs.len(),
-                            delta_msgs = delta_msgs.len(),
-                            "Reusing warm ACP session (delta-only prompt for max cache hit)"
-                        );
-                        reused_session = Some((rec.agy_session_id, mcp_tok, mcp_rx));
+                        if is_ephemeral {
+                            match self.acp.fork_session(&rec.agy_session_id).await {
+                                Ok(forked) => {
+                                    info!(
+                                        parent_session_id = %rec.agy_session_id,
+                                        fork_session_id = %forked.session_id,
+                                        prefix_msgs = prefix_msgs.len(),
+                                        "Forked warm ACP session for ephemeral suggestion request (parent preserved)"
+                                    );
+                                    reused_session = Some((forked.session_id, None, None));
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        parent_session_id = %rec.agy_session_id,
+                                        error = %e,
+                                        "Failed to fork warm ACP session for ephemeral request; falling back to isolated fresh session"
+                                    );
+                                }
+                            }
+                        } else {
+                            info!(
+                                session_id = %rec.agy_session_id,
+                                prefix_msgs = prefix_msgs.len(),
+                                delta_msgs = delta_msgs.len(),
+                                "Reusing warm ACP session (delta-only prompt for max cache hit)"
+                            );
+                            reused_session = Some((rec.agy_session_id, mcp_tok, mcp_rx));
+                        }
                     }
                 }
             }
@@ -615,11 +649,14 @@ impl BridgeEngine {
                     .await?;
                 (sid, true, existing_mcp_token, mcp_rx, blocks)
             } else {
-                // Create a brand new ACP session with full system prompt + optional MCP tool server
+                // Create a brand new ACP session with full system prompt + optional MCP tool server.
+                // Skip MCP tool registration for ephemeral suggestion-mode requests (they never use tools).
+                let bootstrap_tools: &[ToolDefinition] =
+                    if is_ephemeral { &[] } else { &active_tools };
                 let (mcp_servers, mcp_tok, mcp_server_name, mcp_tool_rx) =
-                    if !active_tools.is_empty() {
+                    if !bootstrap_tools.is_empty() {
                         let (tool_tx, tool_rx) = mpsc::unbounded_channel();
-                        let tok = self.mcp.register_session(active_tools.clone(), tool_tx);
+                        let tok = self.mcp.register_session(bootstrap_tools.to_vec(), tool_tx);
                         let srv_name = format!("agybridge_{}", &tok[..8]);
                         let port = *self.internal_port.lock().await;
                         let srv = AcpMcpServerHttp {
@@ -635,9 +672,9 @@ impl BridgeEngine {
 
                 let (session_sys_append, inline_sys_prefix) = build_bridge_system_prompt(
                     &system_text,
-                    &active_tools,
+                    bootstrap_tools,
                     mcp_server_name.as_deref(),
-                    has_server_web_tools,
+                    has_server_web_tools && !is_ephemeral,
                     req.output_config.as_ref(),
                     self.config.allow_builtin_tools,
                 );
@@ -680,18 +717,27 @@ impl BridgeEngine {
                 (sess.session_id, false, mcp_tok, mcp_tool_rx, blocks)
             };
 
-        // Record LRU & evict oldest idle ACP session if > 8 live sessions are open
-        self.touch_open_session(&agy_session_id).await;
+        // Record LRU & evict oldest idle ACP session if > max live sessions are open
+        // (skip for ephemeral forked/temporary sessions since they are closed right after the turn).
+        if !is_ephemeral {
+            self.touch_open_session(&agy_session_id).await;
+        }
 
         // Configure model and thought level for this turn
-        self.acp
+        if let Err(e) = self
+            .acp
             .configure_session(
                 &agy_session_id,
                 &resolved_model.agy_model_id,
                 resolved_model.thought_level.as_deref(),
             )
             .await
-            .map_err(map_acp_error)?;
+        {
+            if is_ephemeral {
+                self.acp.close_session(&agy_session_id).await;
+            }
+            return Err(map_acp_error(e));
+        }
 
         let broker = Arc::new(TurnBroker::new(
             agy_session_id.clone(),
@@ -699,6 +745,7 @@ impl BridgeEngine {
             system_hash,
             tools_hash,
             mcp_token.clone(),
+            is_ephemeral,
         ));
         let rx = broker.attach_consumer().await;
 
@@ -856,6 +903,7 @@ impl BridgeEngine {
             let mut got_first_thought = false;
             let mut got_first_text = false;
             let mut suppressed_rate_limit: Option<(String, u64)> = None;
+            let mut suppressed_transport_error: Option<String> = None;
             let mut latest_context_used: u64 = 0;
             let mut tool_rounds: u64 = 0;
 
@@ -901,6 +949,10 @@ impl BridgeEngine {
                                         err_buf.push_str(&text);
                                         continue;
                                     }
+                                    if let Some(ref mut err_buf) = suppressed_transport_error {
+                                        err_buf.push_str(&text);
+                                        continue;
+                                    }
                                     if !got_first_text
                                         && !got_first_thought
                                         && broker.acc_tool_uses.lock().await.is_empty()
@@ -918,6 +970,17 @@ impl BridgeEngine {
                                             got_first_text = true;
                                             continue;
                                         }
+                                    }
+                                    if detect_upstream_transport_error_text(&text) {
+                                        warn!(
+                                            session_id = %sid,
+                                            model = %broker.model_used,
+                                            error_banner = %text.trim(),
+                                            "Detected inline upstream transport error banner from agy; converting to API error"
+                                        );
+                                        suppressed_transport_error = Some(text);
+                                        got_first_text = true;
+                                        continue;
                                     }
                                     if !got_first_text {
                                         got_first_text = true;
@@ -988,6 +1051,10 @@ impl BridgeEngine {
                                         err_buf.push_str(&text);
                                         continue;
                                     }
+                                    if let Some(ref mut err_buf) = suppressed_transport_error {
+                                        err_buf.push_str(&text);
+                                        continue;
+                                    }
                                     if !got_first_text
                                         && !got_first_thought
                                         && broker.acc_tool_uses.lock().await.is_empty()
@@ -999,6 +1066,17 @@ impl BridgeEngine {
                                             got_first_text = true;
                                             continue;
                                         }
+                                    }
+                                    if detect_upstream_transport_error_text(&text) {
+                                        warn!(
+                                            session_id = %sid,
+                                            model = %broker.model_used,
+                                            error_banner = %text.trim(),
+                                            "Detected inline upstream transport error banner from agy; converting to API error"
+                                        );
+                                        suppressed_transport_error = Some(text);
+                                        got_first_text = true;
+                                        continue;
                                     }
                                     got_first_text = true;
                                     broker.acc_text.lock().await.push_str(&text);
@@ -1024,12 +1102,21 @@ impl BridgeEngine {
             engine.busy_sessions.remove(&sid);
             engine.parked_turns.retain(|_, b| !Arc::ptr_eq(b, &broker));
 
+            let mut close_corrupted_session = false;
             match prompt_result {
                 Some(Ok(res)) => {
                     if let Some((err_text, retry_secs)) = suppressed_rate_limit {
                         broker
                             .emit(TurnStreamItem::Error(
                                 ApiError::rate_limit_with_retry(err_text.trim(), retry_secs)
+                                    .with_agy_model(broker.model_used.clone()),
+                            ))
+                            .await;
+                    } else if let Some(err_text) = suppressed_transport_error {
+                        close_corrupted_session = true;
+                        broker
+                            .emit(TurnStreamItem::Error(
+                                ApiError::internal(err_text.trim())
                                     .with_agy_model(broker.model_used.clone()),
                             ))
                             .await;
@@ -1042,6 +1129,14 @@ impl BridgeEngine {
                             broker
                                 .emit(TurnStreamItem::Error(
                                     ApiError::rate_limit_with_retry(full_text.trim(), retry_secs)
+                                        .with_agy_model(broker.model_used.clone()),
+                                ))
+                                .await;
+                        } else if detect_upstream_transport_error_text(&full_text) {
+                            close_corrupted_session = true;
+                            broker
+                                .emit(TurnStreamItem::Error(
+                                    ApiError::internal(full_text.trim())
                                         .with_agy_model(broker.model_used.clone()),
                                 ))
                                 .await;
@@ -1085,6 +1180,18 @@ impl BridgeEngine {
                         ))
                         .await;
                 }
+            }
+
+            // Release the per-session guard before cleaning up locks / closing ephemeral or corrupted sessions.
+            drop(_session_guard);
+            if broker.ephemeral || close_corrupted_session {
+                if close_corrupted_session && !broker.ephemeral {
+                    if let Some((_, tok)) = engine.session_mcp_tokens.remove(&sid) {
+                        engine.mcp.unregister_session(&tok);
+                    }
+                }
+                engine.acp.close_session(&sid).await;
+                engine.session_locks.remove(&sid);
             }
         });
     }
@@ -2547,6 +2654,45 @@ fn map_acp_usage(u: &AcpUsage) -> Usage {
     }
 }
 
+/// Returns `true` when the incoming trailing delta is an automatic, throwaway side-request
+/// such as Claude Desktop's `[SUGGESTION MODE: ...]` prompt-suggestion turn fired right after
+/// `EndTurn`. Running these on a forked session avoids mutating the parent ACP session or
+/// overwriting SQLite's `prefix_hash`.
+pub fn is_ephemeral_suggestion_request(delta_msgs: &[Message]) -> bool {
+    delta_msgs.iter().any(|msg| {
+        msg.role == "user"
+            && msg.content.into_blocks().iter().any(|b| match b {
+                ContentBlock::Text { text, .. } => {
+                    text.trim_start().starts_with("[SUGGESTION MODE:")
+                }
+                _ => false,
+            })
+    })
+}
+
+/// Detects inline upstream transport error banners that `agy acp` occasionally emits as plain
+/// assistant `TextChunk` + `EndTurn` (e.g. `⚠️ INVALID_ARGUMENT (code 400): Request contains an
+/// invalid argument.`) instead of returning an RPC error. Converting these to Anthropic
+/// `api_error` lets clients auto-retry and prevents poisoning SQLite with a broken session.
+pub fn detect_upstream_transport_error_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 500 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.starts_with("⚠️")
+        && (lower.contains("invalid_argument (code 400)")
+            || lower.contains("internal (code 500)")
+            || lower.contains("unavailable (code 503)")
+            || lower.contains("deadline_exceeded"))
+    {
+        return true;
+    }
+    lower.starts_with("api error: transport error (")
+        && !lower.contains("resourceexhausted")
+        && !lower.contains("http 429")
+}
+
 /// Detects upstream `agy` / Google transport rate-limit errors emitted as plain assistant text
 /// (e.g. `API error: transport error (ResourceExhausted, HTTP 429): ...`) while avoiding false
 /// positives on normal assistant explanations about HTTP 429.
@@ -3270,5 +3416,41 @@ mod tests {
             false,
         );
         assert!(!append_sub.contains("Act as an orchestrator by default"));
+    }
+
+    #[test]
+    fn detects_ephemeral_suggestion_mode_and_upstream_400_error_banners() {
+        let suggestion_delta = vec![Message {
+            role: "user".to_string(),
+            content: MessageContent::Text(
+                "[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]"
+                    .to_string(),
+            ),
+        }];
+        assert!(is_ephemeral_suggestion_request(&suggestion_delta));
+
+        let normal_delta = vec![Message {
+            role: "user".to_string(),
+            content: MessageContent::Text("Check git status and run tests".to_string()),
+        }];
+        assert!(!is_ephemeral_suggestion_request(&normal_delta));
+
+        assert!(detect_upstream_transport_error_text(
+            "\n⚠️ INVALID_ARGUMENT (code 400): Request contains an invalid argument.\n"
+        ));
+        assert!(detect_upstream_transport_error_text(
+            "⚠️ INTERNAL (code 500): Internal error encountered."
+        ));
+        assert!(detect_upstream_transport_error_text(
+            "API error: transport error (InvalidArgument, HTTP 400): Request contains an invalid argument."
+        ));
+        // Normal assistant prose mentioning the error code mid-sentence must NOT trigger
+        assert!(!detect_upstream_transport_error_text(
+            "The server returned ⚠️ INVALID_ARGUMENT (code 400) because the payload was malformed."
+        ));
+        // Rate limit 429 is handled by detect_upstream_rate_limit_text instead
+        assert!(!detect_upstream_transport_error_text(
+            "API error: transport error (ResourceExhausted, HTTP 429): quota exceeded"
+        ));
     }
 }

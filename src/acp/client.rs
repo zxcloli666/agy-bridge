@@ -123,6 +123,13 @@ impl AcpSupervisor {
         workspace_dir: PathBuf,
         allow_builtin_tools: bool,
     ) -> Self {
+        let workspace_dir = if workspace_dir.is_relative() {
+            std::env::current_dir()
+                .map(|d| d.join(&workspace_dir))
+                .unwrap_or(workspace_dir)
+        } else {
+            workspace_dir
+        };
         Self {
             agy_bin,
             agy_app_data_dir,

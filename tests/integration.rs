@@ -809,3 +809,117 @@ async fn test_usage_json_and_prometheus_metrics() {
     let prom_alias_text = prom_alias.text().await.unwrap();
     assert!(prom_alias_text.contains("agy_quota_remaining_ratio{"));
 }
+
+#[tokio::test]
+async fn test_ephemeral_suggestion_mode_forks_without_poisoning_parent_session() {
+    let srv = TestServer::start(None).await;
+
+    // 1. Turn 1 establishes warm parent session S1
+    let r1 = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 256,
+            "system": "You are Claude Code.",
+            "messages": [{"role": "user", "content": "Hello, check my project"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    let s1 = r1
+        .headers()
+        .get("x-agy-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        r1.headers()
+            .get("x-agy-session-reused")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "false"
+    );
+    let b1: Value = r1.json().await.unwrap();
+    let reply1 = b1["content"][0]["text"].as_str().unwrap().to_string();
+
+    // 2. Claude Desktop fires automatic `[SUGGESTION MODE]` on top of Turn 1
+    let r_sug = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 64,
+            "system": "You are Claude Code.",
+            "messages": [
+                {"role": "user", "content": "Hello, check my project"},
+                {"role": "assistant", "content": reply1},
+                {"role": "user", "content": "[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_sug.status(), 200);
+    let s_fork = r_sug
+        .headers()
+        .get("x-agy-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(
+        s_fork, s1,
+        "Suggestion mode must run on a forked session, not mutate parent"
+    );
+    assert_eq!(
+        r_sug
+            .headers()
+            .get("x-agy-session-reused")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "true"
+    );
+
+    // 3. Real follow-up user turn on top of Turn 1 MUST still reuse S1 (zero cold start!)
+    let r2 = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 256,
+            "system": "You are Claude Code.",
+            "messages": [
+                {"role": "user", "content": "Hello, check my project"},
+                {"role": "assistant", "content": reply1},
+                {"role": "user", "content": "Now run the tests"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    let s2 = r2
+        .headers()
+        .get("x-agy-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        s2, s1,
+        "Real follow-up turn must reuse original warm parent session S1"
+    );
+    assert_eq!(
+        r2.headers()
+            .get("x-agy-session-reused")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "true"
+    );
+}
