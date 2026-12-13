@@ -1789,7 +1789,7 @@ fn build_bridge_system_prompt(
                 .collect::<Vec<_>>()
                 .join(", ");
             short_append.push(format!(
-                "API Bridge Mode: Follow `<system_instructions>` as your primary persona. NEVER call any built-in Antigravity tools (no read_file, write_file, edit_file, run_command, list_dir, find_by_name, grep_search, search_web, read_url_content, invoke_subagent, run_workflow, swarm, update_steps, schedule, or ask_question). Only call client tools via MCP server `{srv}` ({names}). Before starting a new step or batch of tool calls, emit a brief 1-sentence progress update in the user's language so the user sees live progress instead of silent thinking. When the user asks a direct question that needs no tools, answer immediately in plain text."
+                "API Bridge Mode: Follow `<system_instructions>` as your primary persona. NEVER call any built-in Antigravity tools (no read_file, write_file, edit_file, run_command, list_dir, find_by_name, grep_search, search_web, read_url_content, invoke_subagent, run_workflow, swarm, update_steps, schedule, or ask_question). Only call client tools via MCP server `{srv}` ({names}). Do NOT narrate routine or individual tool calls; only emit a brief 1-sentence update when finishing a major milestone, hitting an important finding/blocker, or changing direction. When the user asks a direct question that needs no tools, answer immediately in plain text."
             ));
         }
     }
