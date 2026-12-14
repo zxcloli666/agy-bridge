@@ -1159,14 +1159,27 @@ impl BridgeEngine {
                                             continue;
                                         }
                                     }
-                                    if detect_upstream_transport_error_text(&text) {
+                                    if let Some((clean_prefix, err_banner)) =
+                                        split_upstream_transport_error_banner(&text)
+                                    {
+                                        if !clean_prefix.is_empty() {
+                                            if !got_first_text {
+                                                info!(session_id = %sid, "ACP first text chunk received");
+                                            }
+                                            broker.acc_text.lock().await.push_str(clean_prefix);
+                                            broker
+                                                .emit(TurnStreamItem::TextDelta(
+                                                    clean_prefix.to_string(),
+                                                ))
+                                                .await;
+                                        }
                                         warn!(
                                             session_id = %sid,
                                             model = %broker.model_used,
-                                            error_banner = %text.trim(),
+                                            error_banner = %err_banner.trim(),
                                             "Detected inline upstream transport error banner from agy; converting to API error"
                                         );
-                                        suppressed_transport_error = Some(text);
+                                        suppressed_transport_error = Some(err_banner.to_string());
                                         got_first_text = true;
                                         continue;
                                     }
@@ -1255,14 +1268,24 @@ impl BridgeEngine {
                                             continue;
                                         }
                                     }
-                                    if detect_upstream_transport_error_text(&text) {
+                                    if let Some((clean_prefix, err_banner)) =
+                                        split_upstream_transport_error_banner(&text)
+                                    {
+                                        if !clean_prefix.is_empty() {
+                                            broker.acc_text.lock().await.push_str(clean_prefix);
+                                            broker
+                                                .emit(TurnStreamItem::TextDelta(
+                                                    clean_prefix.to_string(),
+                                                ))
+                                                .await;
+                                        }
                                         warn!(
                                             session_id = %sid,
                                             model = %broker.model_used,
-                                            error_banner = %text.trim(),
+                                            error_banner = %err_banner.trim(),
                                             "Detected inline upstream transport error banner from agy; converting to API error"
                                         );
-                                        suppressed_transport_error = Some(text);
+                                        suppressed_transport_error = Some(err_banner.to_string());
                                         got_first_text = true;
                                         continue;
                                     }
@@ -1308,23 +1331,39 @@ impl BridgeEngine {
                                     .with_agy_model(broker.model_used.clone()),
                             ))
                             .await;
-                    } else if !got_first_thought
-                        && broker.acc_tool_uses.lock().await.is_empty()
-                        && res.usage.input_tokens == 0
-                    {
+                    } else {
                         let full_text = broker.acc_text.lock().await.clone();
-                        if let Some(retry_secs) = detect_upstream_rate_limit_text(&full_text) {
+                        let trailing_transport_err = full_text
+                            .lines()
+                            .rev()
+                            .find(|l| !l.trim().is_empty())
+                            .filter(|l| detect_upstream_transport_error_text(l))
+                            .map(|l| l.trim().to_string());
+
+                        if !got_first_thought
+                            && broker.acc_tool_uses.lock().await.is_empty()
+                            && res.usage.input_tokens == 0
+                            && detect_upstream_rate_limit_text(&full_text).is_some()
+                        {
+                            let retry_secs =
+                                detect_upstream_rate_limit_text(&full_text).unwrap_or(60);
                             broker
                                 .emit(TurnStreamItem::Error(
                                     ApiError::rate_limit_with_retry(full_text.trim(), retry_secs)
                                         .with_agy_model(broker.model_used.clone()),
                                 ))
                                 .await;
-                        } else if detect_upstream_transport_error_text(&full_text) {
+                        } else if let Some(err_line) = trailing_transport_err {
+                            warn!(
+                                session_id = %sid,
+                                model = %broker.model_used,
+                                error_banner = %err_line,
+                                "Detected trailing inline upstream transport error banner across chunks; converting to API error"
+                            );
                             close_corrupted_session = true;
                             broker
                                 .emit(TurnStreamItem::Error(
-                                    ApiError::internal(full_text.trim())
+                                    ApiError::internal(&err_line)
                                         .with_agy_model(broker.model_used.clone()),
                                 ))
                                 .await;
@@ -1340,17 +1379,6 @@ impl BridgeEngine {
                                 })
                                 .await;
                         }
-                    } else {
-                        let stop_reason = map_acp_stop_reason(&res.stop_reason);
-                        let usage =
-                            normalize_turn_usage(&res.usage, latest_context_used, tool_rounds);
-                        broker
-                            .emit(TurnStreamItem::Finished {
-                                stop_reason,
-                                stop_sequence: None,
-                                usage,
-                            })
-                            .await;
                     }
                 }
                 Some(Err(e)) => {
@@ -2949,7 +2977,7 @@ pub fn is_ephemeral_suggestion_request(delta_msgs: &[Message]) -> bool {
 }
 
 /// Detects inline upstream transport error banners that `agy acp` occasionally emits as plain
-/// assistant `TextChunk` + `EndTurn` (e.g. `⚠️ INVALID_ARGUMENT (code 400): Request contains an
+/// assistant `TextChunk` + `EndTurn` (e.g. `⚠ INVALID_ARGUMENT (code 400): Request contains an
 /// invalid argument.`) instead of returning an RPC error. Converting these to Anthropic
 /// `api_error` lets clients auto-retry and prevents poisoning SQLite with a broken session.
 pub fn detect_upstream_transport_error_text(text: &str) -> bool {
@@ -2958,9 +2986,12 @@ pub fn detect_upstream_transport_error_text(text: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if trimmed.starts_with("⚠️")
+    // Match both `⚠` (U+26A0, what `agy` actually emits) and `⚠️` (U+26A0 + U+FE0F)
+    if trimmed.starts_with('⚠')
         && (lower.contains("invalid_argument (code 400)")
+            || lower.contains("failed_precondition (code 400)")
             || lower.contains("internal (code 500)")
+            || lower.contains("unknown (code 500)")
             || lower.contains("unavailable (code 503)")
             || lower.contains("deadline_exceeded"))
     {
@@ -2969,6 +3000,22 @@ pub fn detect_upstream_transport_error_text(text: &str) -> bool {
     lower.starts_with("api error: transport error (")
         && !lower.contains("resourceexhausted")
         && !lower.contains("http 429")
+}
+
+/// Splits an incoming text chunk into `(clean_prefix, error_banner)` if any line in the chunk
+/// starts with an `agy` inline transport error banner.
+pub fn split_upstream_transport_error_banner(text: &str) -> Option<(&str, &str)> {
+    if detect_upstream_transport_error_text(text) {
+        return Some(("", text));
+    }
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        if detect_upstream_transport_error_text(line) {
+            return Some((&text[..offset], &text[offset..]));
+        }
+        offset += line.len();
+    }
+    None
 }
 
 /// Detects upstream `agy` / Google transport rate-limit errors emitted as plain assistant text
@@ -3751,18 +3798,33 @@ mod tests {
         assert!(!is_ephemeral_suggestion_request(&normal_delta));
 
         assert!(detect_upstream_transport_error_text(
+            "\n⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument.\n"
+        ));
+        assert!(detect_upstream_transport_error_text(
             "\n⚠️ INVALID_ARGUMENT (code 400): Request contains an invalid argument.\n"
         ));
         assert!(detect_upstream_transport_error_text(
-            "⚠️ INTERNAL (code 500): Internal error encountered."
+            "⚠ INTERNAL (code 500): Internal error encountered."
         ));
         assert!(detect_upstream_transport_error_text(
             "API error: transport error (InvalidArgument, HTTP 400): Request contains an invalid argument."
         ));
+        let (prefix, banner) = split_upstream_transport_error_banner(
+            "Правила проекта прочитаны.\n⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument.",
+        )
+        .unwrap();
+        assert_eq!(prefix, "Правила проекта прочитаны.\n");
+        assert!(banner.starts_with('⚠'));
         // Normal assistant prose mentioning the error code mid-sentence must NOT trigger
         assert!(!detect_upstream_transport_error_text(
-            "The server returned ⚠️ INVALID_ARGUMENT (code 400) because the payload was malformed."
+            "The server returned ⚠ INVALID_ARGUMENT (code 400) because the payload was malformed."
         ));
+        assert!(
+            split_upstream_transport_error_banner(
+                "The server returned ⚠ INVALID_ARGUMENT (code 400) earlier."
+            )
+            .is_none()
+        );
         // Rate limit 429 is handled by detect_upstream_rate_limit_text instead
         assert!(!detect_upstream_transport_error_text(
             "API error: transport error (ResourceExhausted, HTTP 429): quota exceeded"
