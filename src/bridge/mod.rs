@@ -1096,8 +1096,9 @@ impl BridgeEngine {
                             Some(McpSessionEvent::ToolCall(first_tc)) => {
                                 let mut batch = vec![first_tc];
                                 if !disable_parallel_tools {
-                                    // Brief coalesce window to capture parallel tool calls issued in the same step
-                                    let deadline = tokio::time::Instant::now() + Duration::from_millis(120);
+                                    // Tight coalesce window (15ms): catches genuinely concurrent loopback
+                                    // MCP calls without adding 120ms dead latency to every sequential call.
+                                    let deadline = tokio::time::Instant::now() + Duration::from_millis(15);
                                     while let Ok(Some(next_ev)) = tokio::time::timeout_at(deadline, recv_optional(&mut mcp_event_rx)).await {
                                         match next_ev {
                                             McpSessionEvent::ToolCall(tc) => batch.push(tc),

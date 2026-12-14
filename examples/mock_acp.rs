@@ -82,7 +82,7 @@ async fn main() {
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let mut sessions: HashMap<String, MockSession> = HashMap::new();
 
     for line in stdin.lock().lines() {

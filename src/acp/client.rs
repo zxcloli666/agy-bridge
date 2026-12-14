@@ -227,6 +227,24 @@ impl AcpSupervisor {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
+        // Ensure loopback MCP calls (`http://127.0.0.1:{port}/_internal/mcp/...`) always bypass
+        // any system/VPN HTTP_PROXY while keeping proxy routing for external Google API traffic.
+        let mut no_proxy = std::env::var("NO_PROXY")
+            .or_else(|_| std::env::var("no_proxy"))
+            .unwrap_or_default();
+        for host in ["127.0.0.1", "localhost", "::1"] {
+            if !no_proxy
+                .split(',')
+                .any(|h| h.trim().eq_ignore_ascii_case(host))
+            {
+                if !no_proxy.is_empty() {
+                    no_proxy.push(',');
+                }
+                no_proxy.push_str(host);
+            }
+        }
+        cmd.env("NO_PROXY", &no_proxy).env("no_proxy", &no_proxy);
+
         info!(bin = %self.agy_bin, cwd = %self.workspace_dir.display(), "Spawning agy acp subprocess");
         let mut child = cmd
             .spawn()

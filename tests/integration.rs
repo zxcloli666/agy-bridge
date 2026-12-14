@@ -104,7 +104,7 @@ impl TestServer {
 
         Self {
             base_url: format!("http://{addr}"),
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
             _dir: dir,
             acp,
         }
