@@ -1,6 +1,6 @@
 [package]
 name = "agy-bridge"
-version = "1.2.2"
+version = "1.3.0"
 edition = "2024"
 rust-version = "1.85"
 description = "High-reliability, token-efficient Anthropic Claude API bridge backed by Google Antigravity CLI (agy)"
