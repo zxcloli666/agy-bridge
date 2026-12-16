@@ -10,6 +10,8 @@ pub struct Config {
     pub agy_bin: String,
     pub agy_app_data_dir: String,
     pub agy_extra_args: Vec<String>,
+    pub agy_proxy: Option<String>,
+    pub agy_no_proxy: Option<String>,
     pub data_dir: PathBuf,
     pub default_model: String,
     pub model_map: HashMap<String, String>,
@@ -56,6 +58,17 @@ impl Config {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let agy_proxy = std::env::var("AGY_BRIDGE_PROXY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref proxy) = agy_proxy {
+            validate_proxy_url(proxy)?;
+        }
+        let agy_no_proxy = std::env::var("AGY_BRIDGE_NO_PROXY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let data_dir = PathBuf::from(
             std::env::var("AGY_BRIDGE_DATA_DIR").unwrap_or_else(|_| "./data".to_string()),
         );
@@ -141,6 +154,8 @@ impl Config {
             agy_bin,
             agy_app_data_dir,
             agy_extra_args,
+            agy_proxy,
+            agy_no_proxy,
             data_dir,
             default_model,
             model_map,
@@ -195,5 +210,135 @@ fn load_dotenv_if_present() {
         unsafe {
             std::env::set_var(key, val);
         }
+    }
+}
+
+/// Validates that `AGY_BRIDGE_PROXY` starts with a supported proxy URL scheme.
+pub fn validate_proxy_url(proxy: &str) -> anyhow::Result<()> {
+    let lower = proxy.to_ascii_lowercase();
+    let valid_scheme = [
+        "http://",
+        "https://",
+        "socks5://",
+        "socks5h://",
+        "socks4://",
+    ]
+    .iter()
+    .any(|scheme| lower.starts_with(scheme));
+    if !valid_scheme {
+        return Err(anyhow::anyhow!(
+            "Invalid AGY_BRIDGE_PROXY `{}`: must include scheme (e.g. http://127.0.0.1:7890 or socks5://127.0.0.1:1080)",
+            redact_proxy_url(proxy)
+        ));
+    }
+    let after_scheme = proxy.split_once("://").map(|(_, rest)| rest).unwrap_or("");
+    let host_part = after_scheme
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(after_scheme);
+    if host_part.trim().is_empty() {
+        return Err(anyhow::anyhow!(
+            "Invalid AGY_BRIDGE_PROXY: missing proxy host"
+        ));
+    }
+    Ok(())
+}
+
+/// Redacts embedded `user:pass@` credentials from a proxy URL for safe logging.
+pub fn redact_proxy_url(proxy: &str) -> String {
+    if let Some((scheme, rest)) = proxy.split_once("://") {
+        if let Some((_, host_and_path)) = rest.rsplit_once('@') {
+            return format!("{scheme}://***@{host_and_path}");
+        }
+    }
+    proxy.to_string()
+}
+
+/// Builds a deduplicated `NO_PROXY` list that merges inherited `NO_PROXY`, optional
+/// `AGY_BRIDGE_NO_PROXY`, and guaranteed loopback bypass entries (`127.0.0.1,localhost,::1`)
+/// so internal MCP server and local `agy` loopback calls never traverse an external proxy.
+pub fn build_agy_no_proxy(
+    extra_no_proxy: Option<&str>,
+    inherited_no_proxy: Option<&str>,
+) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    let mut push_unique = |raw: &str| {
+        for item in raw.split(',') {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !entries.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
+                entries.push(trimmed.to_string());
+            }
+        }
+    };
+
+    if let Some(inherited) = inherited_no_proxy {
+        push_unique(inherited);
+    }
+    if let Some(extra) = extra_no_proxy {
+        push_unique(extra);
+    }
+    push_unique("127.0.0.1,localhost,::1");
+    entries.join(",")
+}
+
+/// Applies configured proxy + loopback-safe `NO_PROXY` environment variables to a spawned
+/// `agy` CLI subprocess (`agy acp` or `agy usage`).
+pub fn apply_agy_proxy_env(
+    cmd: &mut tokio::process::Command,
+    proxy: Option<&str>,
+    extra_no_proxy: Option<&str>,
+) {
+    if let Some(proxy_url) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.env("HTTP_PROXY", proxy_url)
+            .env("http_proxy", proxy_url)
+            .env("HTTPS_PROXY", proxy_url)
+            .env("https_proxy", proxy_url)
+            .env("ALL_PROXY", proxy_url)
+            .env("all_proxy", proxy_url);
+    }
+
+    let inherited = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .ok();
+    let no_proxy = build_agy_no_proxy(extra_no_proxy, inherited.as_deref());
+    cmd.env("NO_PROXY", &no_proxy).env("no_proxy", &no_proxy);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_and_redacts_proxy_urls() {
+        assert!(validate_proxy_url("http://127.0.0.1:7890").is_ok());
+        assert!(validate_proxy_url("https://proxy.example.com:8443").is_ok());
+        assert!(validate_proxy_url("socks5://user:secret@127.0.0.1:1080").is_ok());
+        assert!(validate_proxy_url("socks5h://127.0.0.1:1080").is_ok());
+        assert!(validate_proxy_url("127.0.0.1:7890").is_err());
+        assert!(validate_proxy_url("http://").is_err());
+
+        assert_eq!(
+            redact_proxy_url("http://user:s3cr3t@proxy.example.com:8080"),
+            "http://***@proxy.example.com:8080"
+        );
+        assert_eq!(
+            redact_proxy_url("socks5://127.0.0.1:1080"),
+            "socks5://127.0.0.1:1080"
+        );
+    }
+
+    #[test]
+    fn builds_deduplicated_no_proxy_with_loopback_hosts() {
+        let merged = build_agy_no_proxy(
+            Some("corp.local, localhost , 10.0.0.0/8"),
+            Some("127.0.0.1, internal.dev"),
+        );
+        assert_eq!(
+            merged,
+            "127.0.0.1,internal.dev,corp.local,localhost,10.0.0.0/8,::1"
+        );
     }
 }

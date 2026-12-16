@@ -26,6 +26,8 @@ async fn start_live_bridge() -> (String, TempDir, Arc<AcpSupervisor>) {
         agy_bin: std::env::var("AGY_BRIDGE_AGY_BIN").unwrap_or_else(|_| "agy".to_string()),
         agy_app_data_dir: "agy-bridge-live-test".to_string(),
         agy_extra_args: vec![],
+        agy_proxy: None,
+        agy_no_proxy: None,
         data_dir: dir.path().to_path_buf(),
         default_model: "gemini-4-carbon-low".to_string(),
         model_map: HashMap::new(),

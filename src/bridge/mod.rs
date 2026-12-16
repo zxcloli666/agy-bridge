@@ -331,10 +331,10 @@ impl BridgeEngine {
             .expect("Failed to construct reqwest client");
         let port = config.port;
         let max_conc = config.max_concurrency;
-        let usage_cache = Arc::new(UsageCache::new(
-            config.agy_bin.clone(),
-            config.usage_cache_ttl,
-        ));
+        let usage_cache = Arc::new(
+            UsageCache::new(config.agy_bin.clone(), config.usage_cache_ttl)
+                .with_proxy(config.agy_proxy.clone(), config.agy_no_proxy.clone()),
+        );
         Self {
             config,
             acp,

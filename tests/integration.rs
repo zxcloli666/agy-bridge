@@ -54,6 +54,14 @@ struct TestServer {
 
 impl TestServer {
     async fn start(api_key: Option<String>) -> Self {
+        Self::start_with_proxy(api_key, None, None).await
+    }
+
+    async fn start_with_proxy(
+        api_key: Option<String>,
+        agy_proxy: Option<String>,
+        agy_no_proxy: Option<String>,
+    ) -> Self {
         let dir = TempDir::new().unwrap();
         let bin = mock_acp_binary();
 
@@ -64,6 +72,8 @@ impl TestServer {
             agy_bin: bin.to_string_lossy().to_string(),
             agy_app_data_dir: "agy-bridge-test".to_string(),
             agy_extra_args: vec!["--mock".to_string()],
+            agy_proxy: agy_proxy.clone(),
+            agy_no_proxy: agy_no_proxy.clone(),
             data_dir: dir.path().to_path_buf(),
             default_model: "claude-sonnet-5-5-medium".to_string(),
             model_map: HashMap::new(),
@@ -81,13 +91,16 @@ impl TestServer {
         });
 
         let store = Arc::new(Store::open(&config.db_path()).unwrap());
-        let acp = Arc::new(AcpSupervisor::new(
-            config.agy_bin.clone(),
-            config.agy_app_data_dir.clone(),
-            config.agy_extra_args.clone(),
-            config.workspace_dir(),
-            config.allow_builtin_tools,
-        ));
+        let acp = Arc::new(
+            AcpSupervisor::new(
+                config.agy_bin.clone(),
+                config.agy_app_data_dir.clone(),
+                config.agy_extra_args.clone(),
+                config.workspace_dir(),
+                config.allow_builtin_tools,
+            )
+            .with_proxy(agy_proxy, agy_no_proxy),
+        );
         acp.ensure_started().await.unwrap();
 
         let mcp = Arc::new(McpRegistry::new(config.tool_timeout));
@@ -1135,5 +1148,50 @@ async fn test_session_memory_tools_ui_thinking_and_compaction_survival() {
     assert!(
         !text_new.contains("<session_memory_reminders>"),
         "Session notes must NEVER leak into a new unrelated chat, got: {text_new}"
+    );
+}
+
+#[tokio::test]
+async fn test_agy_proxy_env_propagates_with_loopback_bypass() {
+    let srv = TestServer::start_with_proxy(
+        None,
+        Some("socks5://user:pass@127.0.0.1:1080".to_string()),
+        Some("corp.local,internal.net".to_string()),
+    )
+    .await;
+
+    let resp = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 256,
+            "messages": [{"role": "user", "content": "PRINT_PROXY_ENV"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    let txt = body["content"][0]["text"].as_str().unwrap();
+    assert!(
+        txt.contains("HTTP_PROXY=socks5://user:pass@127.0.0.1:1080"),
+        "Expected HTTP_PROXY on agy subprocess, got: {txt}"
+    );
+    assert!(
+        txt.contains("HTTPS_PROXY=socks5://user:pass@127.0.0.1:1080"),
+        "Expected HTTPS_PROXY on agy subprocess, got: {txt}"
+    );
+    assert!(
+        txt.contains("ALL_PROXY=socks5://user:pass@127.0.0.1:1080"),
+        "Expected ALL_PROXY on agy subprocess, got: {txt}"
+    );
+    assert!(
+        txt.contains("corp.local")
+            && txt.contains("internal.net")
+            && txt.contains("127.0.0.1")
+            && txt.contains("localhost")
+            && txt.contains("::1"),
+        "Expected NO_PROXY to include custom hosts + loopback bypass, got: {txt}"
     );
 }

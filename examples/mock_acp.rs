@@ -488,7 +488,15 @@ async fn main() {
                     }
                 }
 
-                let reply = if joined.contains(
+                let reply = if joined.contains("PRINT_PROXY_ENV") {
+                    let http_p = std::env::var("HTTP_PROXY").unwrap_or_default();
+                    let https_p = std::env::var("HTTPS_PROXY").unwrap_or_default();
+                    let all_p = std::env::var("ALL_PROXY").unwrap_or_default();
+                    let no_p = std::env::var("NO_PROXY").unwrap_or_default();
+                    format!(
+                        "HTTP_PROXY={http_p}|HTTPS_PROXY={https_p}|ALL_PROXY={all_p}|NO_PROXY={no_p}"
+                    )
+                } else if joined.contains(
                     "Your task is to create a detailed summary of the conversation so far",
                 ) {
                     let saw_reminders = joined.contains("<session_memory_reminders>");

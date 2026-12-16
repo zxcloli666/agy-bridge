@@ -103,6 +103,8 @@ pub struct AcpSupervisor {
     agy_bin: String,
     agy_app_data_dir: String,
     agy_extra_args: Vec<String>,
+    agy_proxy: Option<String>,
+    agy_no_proxy: Option<String>,
     workspace_dir: PathBuf,
     allow_builtin_tools: bool,
     next_id: AtomicU64,
@@ -134,6 +136,8 @@ impl AcpSupervisor {
             agy_bin,
             agy_app_data_dir,
             agy_extra_args,
+            agy_proxy: None,
+            agy_no_proxy: None,
             workspace_dir,
             allow_builtin_tools,
             next_id: AtomicU64::new(1),
@@ -144,6 +148,12 @@ impl AcpSupervisor {
             restart_count: AtomicU64::new(0),
             initialized_once: AtomicBool::new(false),
         }
+    }
+
+    pub fn with_proxy(mut self, proxy: Option<String>, no_proxy: Option<String>) -> Self {
+        self.agy_proxy = proxy;
+        self.agy_no_proxy = no_proxy;
+        self
     }
 
     fn next_req_id(&self) -> u64 {
@@ -227,25 +237,24 @@ impl AcpSupervisor {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        // Ensure loopback MCP calls (`http://127.0.0.1:{port}/_internal/mcp/...`) always bypass
-        // any system/VPN HTTP_PROXY while keeping proxy routing for external Google API traffic.
-        let mut no_proxy = std::env::var("NO_PROXY")
-            .or_else(|_| std::env::var("no_proxy"))
-            .unwrap_or_default();
-        for host in ["127.0.0.1", "localhost", "::1"] {
-            if !no_proxy
-                .split(',')
-                .any(|h| h.trim().eq_ignore_ascii_case(host))
-            {
-                if !no_proxy.is_empty() {
-                    no_proxy.push(',');
-                }
-                no_proxy.push_str(host);
-            }
-        }
-        cmd.env("NO_PROXY", &no_proxy).env("no_proxy", &no_proxy);
+        // Apply configured proxy (HTTP/HTTPS/SOCKS5) and ensure loopback MCP / local language-server
+        // traffic (`127.0.0.1`, `localhost`, `::1`) always bypasses any external proxy.
+        crate::config::apply_agy_proxy_env(
+            &mut cmd,
+            self.agy_proxy.as_deref(),
+            self.agy_no_proxy.as_deref(),
+        );
 
-        info!(bin = %self.agy_bin, cwd = %self.workspace_dir.display(), "Spawning agy acp subprocess");
+        let redacted_proxy = self
+            .agy_proxy
+            .as_deref()
+            .map(crate::config::redact_proxy_url);
+        info!(
+            bin = %self.agy_bin,
+            cwd = %self.workspace_dir.display(),
+            proxy = redacted_proxy.as_deref().unwrap_or("none"),
+            "Spawning agy acp subprocess"
+        );
         let mut child = cmd
             .spawn()
             .with_context(|| format!("Failed to spawn `{}`", self.agy_bin))?;

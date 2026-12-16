@@ -34,6 +34,9 @@ services:
       AGY_BRIDGE_DEFAULT_MODEL: "gemini-4-hydrogen-medium"
       AGY_BRIDGE_MAX_CONCURRENCY: "16"
       AGY_BRIDGE_ALLOW_BUILTIN_TOOLS: "false"
+      # Optional proxy for `agy` CLI (http://, https://, socks5://, socks5h://; loopback MCP is always bypassed)
+      AGY_BRIDGE_PROXY: "${AGY_BRIDGE_PROXY:-}"
+      AGY_BRIDGE_NO_PROXY: "${AGY_BRIDGE_NO_PROXY:-}"
       AGY_BRIDGE_CHECK_UPDATES: "true"
       RUST_LOG: "info,agy_bridge=info"
     volumes:

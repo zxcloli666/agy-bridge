@@ -138,7 +138,7 @@ AGY_BRIDGE_MODEL_MAP='{"fable":"gemini-4-carbon","opus":"gemini-4-neon","sonnet"
 
 ## Configuration
 
-See [`.env.example`](.env.example) for all environment variables (`AGY_BRIDGE_HOST`, `AGY_BRIDGE_PORT`, `AGY_BRIDGE_API_KEY`, `AGY_BRIDGE_DATA_DIR`, `AGY_BRIDGE_MODEL_MAP`, `AGY_BRIDGE_ALLOW_BUILTIN_TOOLS`, `AGY_BRIDGE_SESSION_IDLE_SECS`, `AGY_BRIDGE_SSE_PING_SECS`, etc.).
+See [`.env.example`](.env.example) for all environment variables (`AGY_BRIDGE_HOST`, `AGY_BRIDGE_PORT`, `AGY_BRIDGE_API_KEY`, `AGY_BRIDGE_PROXY`, `AGY_BRIDGE_NO_PROXY`, `AGY_BRIDGE_DATA_DIR`, `AGY_BRIDGE_MODEL_MAP`, `AGY_BRIDGE_ALLOW_BUILTIN_TOOLS`, `AGY_BRIDGE_SESSION_IDLE_SECS`, `AGY_BRIDGE_SSE_PING_SECS`, etc.). Setting `AGY_BRIDGE_PROXY` (e.g. `http://127.0.0.1:7890` or `socks5://user:pass@host:1080`) injects `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` into spawned `agy acp` and `agy usage` subprocesses while automatically keeping `127.0.0.1,localhost,::1` in `NO_PROXY` so internal loopback MCP calls are never proxied.
 
 ## Testing
 

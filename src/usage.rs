@@ -81,6 +81,8 @@ impl QuotaUsageSnapshot {
 /// multiple Grafana panels refreshing simultaneously only spawn one CLI probe.
 pub struct UsageCache {
     agy_bin: String,
+    agy_proxy: Option<String>,
+    agy_no_proxy: Option<String>,
     ttl: Duration,
     fetch_lock: Mutex<()>,
     cached: RwLock<Option<(Instant, QuotaUsageSnapshot)>>,
@@ -90,10 +92,18 @@ impl UsageCache {
     pub fn new(agy_bin: String, ttl: Duration) -> Self {
         Self {
             agy_bin,
+            agy_proxy: None,
+            agy_no_proxy: None,
             ttl,
             fetch_lock: Mutex::new(()),
             cached: RwLock::new(None),
         }
+    }
+
+    pub fn with_proxy(mut self, proxy: Option<String>, no_proxy: Option<String>) -> Self {
+        self.agy_proxy = proxy;
+        self.agy_no_proxy = no_proxy;
+        self
     }
 
     pub fn ttl_seconds(&self) -> u64 {
@@ -123,13 +133,22 @@ impl UsageCache {
             }
         }
 
-        let snap = fetch_agy_usage(&self.agy_bin).await?;
+        let snap = fetch_agy_usage(
+            &self.agy_bin,
+            self.agy_proxy.as_deref(),
+            self.agy_no_proxy.as_deref(),
+        )
+        .await?;
         *self.cached.write().await = Some((Instant::now(), snap.clone()));
         Ok((snap, false))
     }
 }
 
-async fn fetch_agy_usage(agy_bin: &str) -> Result<QuotaUsageSnapshot> {
+async fn fetch_agy_usage(
+    agy_bin: &str,
+    agy_proxy: Option<&str>,
+    agy_no_proxy: Option<&str>,
+) -> Result<QuotaUsageSnapshot> {
     debug!(bin = %agy_bin, "Running `agy usage --json` to fetch account quota");
     let mut cmd = Command::new(agy_bin);
     cmd.args(["usage", "--json"])
@@ -137,6 +156,7 @@ async fn fetch_agy_usage(agy_bin: &str) -> Result<QuotaUsageSnapshot> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    crate::config::apply_agy_proxy_env(&mut cmd, agy_proxy, agy_no_proxy);
 
     let output = tokio::time::timeout(USAGE_CMD_TIMEOUT, cmd.output())
         .await

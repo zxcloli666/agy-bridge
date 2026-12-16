@@ -34,13 +34,16 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(config.workspace_dir())?;
 
     let store = Arc::new(Store::open(&config.db_path())?);
-    let acp = Arc::new(AcpSupervisor::new(
-        config.agy_bin.clone(),
-        config.agy_app_data_dir.clone(),
-        config.agy_extra_args.clone(),
-        config.workspace_dir(),
-        config.allow_builtin_tools,
-    ));
+    let acp = Arc::new(
+        AcpSupervisor::new(
+            config.agy_bin.clone(),
+            config.agy_app_data_dir.clone(),
+            config.agy_extra_args.clone(),
+            config.workspace_dir(),
+            config.allow_builtin_tools,
+        )
+        .with_proxy(config.agy_proxy.clone(), config.agy_no_proxy.clone()),
+    );
     let mcp = Arc::new(McpRegistry::new(config.tool_timeout));
     let engine = Arc::new(BridgeEngine::new(config.clone(), acp.clone(), mcp, store));
 
@@ -65,12 +68,17 @@ async fn main() -> anyhow::Result<()> {
 
     let app = build_router(engine.clone());
 
+    let redacted_proxy = config
+        .agy_proxy
+        .as_deref()
+        .map(agy_bridge::config::redact_proxy_url);
     info!(
         version = env!("CARGO_PKG_VERSION"),
         addr = %actual_addr,
         auth_enabled = config.api_key.is_some(),
         allow_builtin_tools = config.allow_builtin_tools,
         default_model = %config.default_model,
+        proxy = redacted_proxy.as_deref().unwrap_or("none"),
         "agy-bridge Anthropic Claude API server listening"
     );
 
