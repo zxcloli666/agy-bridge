@@ -1206,7 +1206,9 @@ impl BridgeEngine {
                                 status,
                                 ..
                             }) => {
-                                if name != "call_mcp_tool" {
+                                let is_bridge_mcp = name == "call_mcp_tool"
+                                    || crate::acp::client::is_bridge_mcp_tool(&name, "");
+                                if !is_bridge_mcp {
                                     warn!(
                                         session_id = %sid,
                                         tool = %name,

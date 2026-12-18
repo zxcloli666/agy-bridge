@@ -792,6 +792,25 @@ fn handle_incoming_jsonrpc(
     }
 }
 
+/// Returns `true` when an ACP tool call targets `agy-bridge`'s own loopback MCP server,
+/// whether invoked via `agy`'s generic wrapper (`call_mcp_tool` with `ServerName: "agybridge_..."`)
+/// or via `agy`'s direct MCP tool naming (`mcp_agybridge_<tok>_<tool>`, `mcp__agybridge_<tok>__<tool>`, etc.).
+pub fn is_bridge_mcp_tool(tool_name: &str, server_name: &str) -> bool {
+    let is_bridge_server = server_name == "client"
+        || server_name.starts_with("client_")
+        || server_name.starts_with("agybridge_");
+
+    if tool_name == "call_mcp_tool" {
+        return is_bridge_server;
+    }
+
+    tool_name.starts_with("mcp_agybridge_")
+        || tool_name.starts_with("mcp__agybridge_")
+        || tool_name.starts_with("agybridge_")
+        || tool_name.starts_with("mcp_client_")
+        || tool_name.starts_with("mcp__client_")
+}
+
 fn handle_permission_request(
     req_id: Value,
     params: Option<&Value>,
@@ -809,10 +828,7 @@ fn handle_permission_request(
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    let is_bridge_mcp = tool_name == "call_mcp_tool"
-        && (server_name == "client"
-            || server_name.starts_with("client_")
-            || server_name.starts_with("agybridge_"));
+    let is_bridge_mcp = is_bridge_mcp_tool(tool_name, server_name);
     // Built-in read-only web search/fetch tools are safe and power Anthropic's server-side WebSearch/WebFetch
     let is_safe_web_tool = matches!(tool_name, "search_web" | "read_url_content");
     let should_approve = is_bridge_mcp || is_safe_web_tool || allow_builtin_tools;
@@ -961,3 +977,34 @@ fn parse_session_info(val: &Value) -> Result<AcpSessionInfo> {
 
 /// Keeps a mapping of active MCP tokens for a session (helper type for tests/debug).
 pub type SessionModelMap = HashMap<String, String>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_both_wrapped_and_direct_bridge_mcp_tool_names() {
+        // Legacy / wrapped `call_mcp_tool`
+        assert!(is_bridge_mcp_tool("call_mcp_tool", "agybridge_131a9b5a"));
+        assert!(is_bridge_mcp_tool("call_mcp_tool", "client"));
+        assert!(is_bridge_mcp_tool("call_mcp_tool", "client_abc"));
+        assert!(!is_bridge_mcp_tool("call_mcp_tool", "external_mcp"));
+        assert!(!is_bridge_mcp_tool("call_mcp_tool", ""));
+
+        // Direct `agy` 1.5.32+ MCP tool names (server_name is empty)
+        assert!(is_bridge_mcp_tool("mcp_agybridge_131a9b5a_Bash", ""));
+        assert!(is_bridge_mcp_tool("mcp_agybridge_131a9b5a_Read", ""));
+        assert!(is_bridge_mcp_tool(
+            "mcp_agybridge_131a9b5a_mcp__ccd_turn__update_plan",
+            ""
+        ));
+        assert!(is_bridge_mcp_tool("mcp__agybridge_131a9b5a__Bash", ""));
+        assert!(is_bridge_mcp_tool("agybridge_131a9b5a_Bash", ""));
+
+        // Non-bridge built-in or third-party tools MUST still be denied
+        assert!(!is_bridge_mcp_tool("read_file", ""));
+        assert!(!is_bridge_mcp_tool("run_command", ""));
+        assert!(!is_bridge_mcp_tool("Bash", ""));
+        assert!(!is_bridge_mcp_tool("mcp_other_server_Bash", ""));
+    }
+}
