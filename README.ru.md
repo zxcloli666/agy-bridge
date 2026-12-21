@@ -28,7 +28,7 @@
 2. Регаешь новый аккаунт, вяжешь новую карту, снова платишь — **через пару дней снова бан**.
 3. Пытаешься пересесть на обычный веб-чат или другую IDE и через час понимаешь, что **слезть с Claude Desktop и Claude Code невозможно** — привык к интерфейсу, diff-просмотру, Rewind, Compact, сабагентам, Bash/Read/Edit тулзам, MCP и Extended Thinking.
 
-При этом в **Google Antigravity (`agy`)** спокойно живут **Gemini 4** (`Neon`, `Carbon`, `Hydrogen`, `Orchestrator`) и модели **Claude** — без рандомных банов аккаунтов, с огромным контекстом и локальной авторизацией через CLI.
+При этом в **Google Antigravity (`agy`)** спокойно живут **Gemini 4** (`Neon`, `Carbon`, `Helium`, `Hydrogen`, `Orchestrator`) и модели **Claude** — без рандомных банов аккаунтов, с огромным контекстом и локальной авторизацией через CLI.
 
 **`agy-bridge` связывает их за 60 секунд.**
 
@@ -168,17 +168,17 @@ claude
 Скопируй `.env.example` в `.env` — `agy-bridge` подхватывает `.env` автоматически при запуске:
 
 ```env
-# Carbon -> Fable, Neon -> Opus, Hydrogen -> Sonnet, Hydrogen Low -> Haiku
+# Carbon -> Fable, Neon -> Opus, Helium -> Sonnet, Hydrogen Low -> Haiku
 # (Antigravity Orchestrator остаётся отдельной моделью в списке)
-AGY_BRIDGE_MODEL_MAP={"fable":"gemini-4-carbon","opus":"gemini-4-neon","sonnet":"gemini-4-hydrogen","haiku":"gemini-4-hydrogen-low"}
-AGY_BRIDGE_DEFAULT_MODEL=gemini-4-hydrogen-medium
+AGY_BRIDGE_MODEL_MAP={"fable":"gemini-4-carbon","opus":"gemini-4-neon","sonnet":"gemini-helium","haiku":"gemini-4-hydrogen-low"}
+AGY_BRIDGE_DEFAULT_MODEL=gemini-helium-medium
 ```
 
 | Модель в меню Claude | Куда реально уходит запрос | Поведение Effort |
 | --- | --- | --- |
 | **Fable 5.2** | `gemini-4-carbon` | Подстраивается под выбранный Effort / Thinking |
 | **Opus 5.5** | `gemini-4-neon` | Подстраивается под выбранный Effort / Thinking |
-| **Sonnet 5.5** | `gemini-4-hydrogen` | Подстраивается под выбранный Effort / Thinking |
+| **Sonnet 5.5** | `gemini-helium` | Подстраивается под выбранный Effort / Thinking |
 | **Haiku 5.5** | `gemini-4-hydrogen-low` | Всегда `low` для быстрых фоновых задач |
 | **Antigravity Orchestrator** | `gemini-pro-orchestrator-neon` | Отдельная модель-оркестратор |
 
@@ -205,7 +205,7 @@ AGY_BRIDGE_DEFAULT_MODEL=gemini-4-hydrogen-medium
 <details>
 <summary><strong>Можно ли запускать модели Gemini 4 прямо в Claude Code и Claude Desktop?</strong></summary>
 
-Да. `Gemini 4` (`Neon`, `Carbon`, `Hydrogen`) и `Antigravity Orchestrator` отображаются прямо в выборе моделей, плюс любые тиры Claude (`fable`, `opus`, `sonnet`, `haiku`) можно перенаправить на нужные модели Gemini через `AGY_BRIDGE_MODEL_MAP` в `.env`.
+Да. `Gemini 4` (`Neon`, `Carbon`, `Helium`, `Hydrogen`) и `Antigravity Orchestrator` отображаются прямо в выборе моделей, плюс любые тиры Claude (`fable`, `opus`, `sonnet`, `haiku`) можно перенаправить на нужные модели Gemini через `AGY_BRIDGE_MODEL_MAP` в `.env`.
 
 </details>
 

@@ -115,7 +115,7 @@ In Claude Desktop, enable Developer Mode (`Help → Troubleshooting → Enable D
 By default (`AGY_BRIDGE_ALL_MODELS=false`), `GET /v1/models` returns a clean, compact list of only the latest models — no legacy Claude versions and no `-low/-medium/-high/-xhigh` spam:
 
 - **Claude (latest)**: `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`
-- **Google / Antigravity**: `claude-gemini-4-neon`, `claude-gemini-4-carbon`, `claude-gemini-4-hydrogen`, `claude-agy-orchestrator` (prefixed with `claude-` so Claude Desktop's picker displays them cleanly)
+- **Google / Antigravity**: `claude-gemini-4-neon`, `claude-gemini-4-carbon`, `claude-gemini-helium`, `claude-gemini-4-hydrogen`, `claude-agy-orchestrator` (prefixed with `claude-` so Claude Desktop's picker displays them cleanly)
 
 Set `AGY_BRIDGE_ALL_MODELS=true` to expose every raw `agy` variant and legacy Claude alias in `GET /v1/models`. Legacy aliases and exact `agy` slugs are always accepted on `POST /v1/messages` regardless of this setting.
 
@@ -126,14 +126,14 @@ Set `AGY_BRIDGE_ALL_MODELS=true` to expose every raw `agy` variant and legacy Cl
 | `claude-sonnet-*` | `claude-sonnet-5-5-medium` (or `-high` when `thinking` enabled) |
 | `claude-haiku-*` | `gemini-4-carbon-low` (fast & low token cost) |
 | `claude-agy-orchestrator` | `gemini-pro-orchestrator-neon` (kept as its own separate model) |
-| `gemini-4-neon` / `carbon` / `hydrogen` | Best matching effort variant (controlled by `thinking` / `effort`) |
+| `gemini-4-neon` / `carbon` / `gemini-helium` / `hydrogen` | Best matching effort variant (controlled by `thinking` / `effort`) |
 
 Override any model or tier (`fable`, `opus`, `sonnet`, `haiku`) via `AGY_BRIDGE_MODEL_MAP` in `.env` (auto-loaded on startup) or environment variables. Base family targets follow the client's `thinking`/`effort` level, while targets with an explicit suffix (e.g. `-low`) remain pinned:
 
 ```bash
-# Example: Carbon -> Fable, Neon -> Opus, Hydrogen -> Sonnet, Hydrogen Low -> Haiku
+# Example: Carbon -> Fable, Neon -> Opus, Helium -> Sonnet, Hydrogen Low -> Haiku
 # (Orchestrator remains available separately as `claude-agy-orchestrator`)
-AGY_BRIDGE_MODEL_MAP='{"fable":"gemini-4-carbon","opus":"gemini-4-neon","sonnet":"gemini-4-hydrogen","haiku":"gemini-4-hydrogen-low"}'
+AGY_BRIDGE_MODEL_MAP='{"fable":"gemini-4-carbon","opus":"gemini-4-neon","sonnet":"gemini-helium","haiku":"gemini-4-hydrogen-low"}'
 ```
 
 ## Configuration

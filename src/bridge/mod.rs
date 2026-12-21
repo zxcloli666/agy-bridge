@@ -2047,6 +2047,8 @@ fn model_family_key(model_id: &str) -> &'static str {
         "neon"
     } else if lower.contains("carbon") {
         "carbon"
+    } else if lower.contains("helium") {
+        "helium"
     } else if lower.contains("hydrogen") {
         "hydrogen"
     } else if lower.contains("opus") {
@@ -2105,8 +2107,10 @@ fn pick_non_conflicting_helper_model(
     // Prefer fast, search-capable models with generous concurrency & low latency
     const PREFERRED: &[(&str, &str)] = &[
         ("gemini-4-hydrogen-medium", "medium"),
+        ("gemini-helium-medium", "medium"),
         ("gemini-4-carbon-medium", "medium"),
         ("gemini-4-hydrogen-low", "low"),
+        ("gemini-helium-low", "low"),
         ("gemini-4-carbon-low", "low"),
         ("claude-sonnet-5-5-medium", "medium"),
         ("gemini-4-neon-low", "low"),
@@ -3503,18 +3507,34 @@ mod tests {
                 .unwrap();
         assert_eq!(alt.agy_model_id, "gemini-4-hydrogen-medium");
 
-        // 3. Concurrent WebSearch while parent Hydrogen session is suspended moves to Carbon
+        // 3. Concurrent WebSearch while parent Hydrogen session is suspended moves to Helium
+        let mut avail_with_helium = avail.clone();
+        avail_with_helium.push(AcpModelInfo {
+            model_id: "gemini-helium-medium".into(),
+            name: "Gemini Helium (Medium)".into(),
+        });
         let busy_hydrogen = vec!["gemini-4-hydrogen-high".to_string()];
         let alt2 = pick_non_conflicting_helper_model(
             "gemini-4-hydrogen-high",
             &busy_hydrogen,
-            &avail,
+            &avail_with_helium,
             true,
         )
         .unwrap();
-        assert_eq!(alt2.agy_model_id, "gemini-4-carbon-medium");
+        assert_eq!(alt2.agy_model_id, "gemini-helium-medium");
 
-        // 4. WebSearch on Orchestrator always moves to fast Hydrogen even when idle
+        // 4. Concurrent WebFetch while parent Helium session is suspended moves to Hydrogen
+        let busy_helium = vec!["gemini-helium-high".to_string()];
+        let alt_helium = pick_non_conflicting_helper_model(
+            "gemini-helium-high",
+            &busy_helium,
+            &avail_with_helium,
+            false,
+        )
+        .unwrap();
+        assert_eq!(alt_helium.agy_model_id, "gemini-4-hydrogen-medium");
+
+        // 5. WebSearch on Orchestrator always moves to fast Hydrogen even when idle
         let alt3 =
             pick_non_conflicting_helper_model("gemini-pro-orchestrator-neon", &[], &avail, true)
                 .unwrap();
@@ -3524,12 +3544,18 @@ mod tests {
     #[test]
     fn parked_helper_routing_only_matches_same_non_lightweight_family() {
         let parked_neon = vec!["gemini-4-neon".to_string()];
+        let parked_helium = vec!["gemini-helium-medium".to_string()];
         let parked_hydrogen = vec!["gemini-4-hydrogen-low".to_string()];
 
         // 1-shot Neon helper while Neon parent is parked -> reroute off Neon
         assert!(should_route_parked_helper(
             "gemini-4-neon-high",
             &parked_neon
+        ));
+        // 1-shot Helium helper while Helium parent is parked -> reroute off Helium
+        assert!(should_route_parked_helper(
+            "gemini-helium-high",
+            &parked_helium
         ));
         // Unrelated Haiku/Hydrogen batch request while Neon parent is parked -> keep on Hydrogen
         assert!(!should_route_parked_helper(

@@ -149,7 +149,7 @@ impl ModelMapper {
                     thought_level: pinned_level.or(desired_level),
                 };
             }
-            // If mapped names a base family (e.g. "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"),
+            // If mapped names a base family (e.g. "gemini-4-carbon", "gemini-4-neon", "gemini-helium"),
             // resolve with the caller's requested thinking/effort level!
             if let Some(family_match) =
                 resolve_base_family(&mapped_lower, desired_level.as_deref(), available)
@@ -507,7 +507,7 @@ fn resolve_base_family(
             // Preferred default effort per family when caller didn't specify thinking/effort
             if base_lower.contains("carbon") || base_lower.contains("haiku") {
                 ["medium", "low", "high", "xhigh"]
-            } else if base_lower.contains("sonnet") {
+            } else if base_lower.contains("sonnet") || base_lower.contains("helium") {
                 ["medium", "high", "low", "xhigh"]
             } else {
                 ["high", "medium", "xhigh", "low"]
@@ -609,6 +609,10 @@ mod tests {
                 name: "Gemini 4 Carbon (Low)".into(),
             },
             AcpModelInfo {
+                model_id: "gemini-helium-medium".into(),
+                name: "Gemini Helium (Medium)".into(),
+            },
+            AcpModelInfo {
                 model_id: "gemini-4-hydrogen-high".into(),
                 name: "Gemini 4 Hydrogen (High)".into(),
             },
@@ -650,6 +654,7 @@ mod tests {
                 "claude-haiku-5-5",
                 "claude-gemini-4-neon",
                 "claude-gemini-4-carbon",
+                "claude-gemini-helium",
                 "claude-gemini-4-hydrogen",
                 "claude-agy-orchestrator",
             ]
@@ -752,14 +757,18 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("fable".into(), "gemini-4-carbon".into());
         map.insert("opus".into(), "gemini-4-neon".into());
-        map.insert("sonnet".into(), "gemini-4-hydrogen".into());
+        map.insert("sonnet".into(), "gemini-helium".into());
         map.insert("haiku".into(), "gemini-4-hydrogen-low".into());
-        let mapper = ModelMapper::new("gemini-4-hydrogen-medium".into(), map, false);
+        let mapper = ModelMapper::new("gemini-helium-medium".into(), map, false);
 
         let mut avail = sample_models();
         avail.push(AcpModelInfo {
             model_id: "gemini-4-carbon-high".into(),
             name: "Gemini 4 Carbon (High)".into(),
+        });
+        avail.push(AcpModelInfo {
+            model_id: "gemini-helium-high".into(),
+            name: "Gemini Helium (High)".into(),
         });
         avail.push(AcpModelInfo {
             model_id: "gemini-4-hydrogen-medium".into(),
@@ -794,7 +803,7 @@ mod tests {
         );
         assert_eq!(opus_low.agy_model_id, "gemini-4-neon-low");
 
-        // Sonnet -> Hydrogen (effort-aware, handles claude-sonnet-5 too)
+        // Sonnet -> Helium (effort-aware, handles claude-sonnet-5 too)
         let sonnet_med = mapper.resolve(
             "claude-sonnet-5",
             Some(&ThinkingConfig::Enabled {
@@ -803,7 +812,7 @@ mod tests {
             None,
             &avail,
         );
-        assert_eq!(sonnet_med.agy_model_id, "gemini-4-hydrogen-medium");
+        assert_eq!(sonnet_med.agy_model_id, "gemini-helium-medium");
 
         // Haiku -> Hydrogen Low (pinned low even if caller sends Adaptive thinking!)
         let haiku_pinned = mapper.resolve(

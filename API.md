@@ -29,9 +29,9 @@ services:
       AGY_BRIDGE_APP_DATA_DIR: "agy-bridge"
       # Protect your server API with a strong secret key
       AGY_BRIDGE_API_KEY: "${AGY_BRIDGE_API_KEY}"
-      # Optional custom routing (Carbon -> Fable, Neon -> Opus, Hydrogen -> Sonnet, Hydrogen Low -> Haiku)
-      AGY_BRIDGE_MODEL_MAP: '{"fable":"gemini-4-carbon","opus":"gemini-4-neon","sonnet":"gemini-4-hydrogen","haiku":"gemini-4-hydrogen-low"}'
-      AGY_BRIDGE_DEFAULT_MODEL: "gemini-4-hydrogen-medium"
+      # Optional custom routing (Carbon -> Fable, Neon -> Opus, Helium -> Sonnet, Hydrogen Low -> Haiku)
+      AGY_BRIDGE_MODEL_MAP: '{"fable":"gemini-4-carbon","opus":"gemini-4-neon","sonnet":"gemini-helium","haiku":"gemini-4-hydrogen-low"}'
+      AGY_BRIDGE_DEFAULT_MODEL: "gemini-helium-medium"
       AGY_BRIDGE_MAX_CONCURRENCY: "16"
       AGY_BRIDGE_ALLOW_BUILTIN_TOOLS: "false"
       # Optional proxy for `agy` CLI (http://, https://, socks5://, socks5h://; loopback MCP is always bypassed)
@@ -404,7 +404,7 @@ curl -s https://ai.yourdomain.com/usage \
   "groups": [
     {
       "name": "Gemini Models",
-      "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen...",
+      "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini Helium, Gemini 4 Hydrogen...",
       "buckets": [
         {
           "id": "gemini-weekly",

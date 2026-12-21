@@ -28,7 +28,7 @@ If you've ever been hit with an **Anthropic account ban**, you know the cycle:
 2. You spin up a fresh account, add a new card, pay again — **banned again** a few days later.
 3. You try switching to a plain web chat or another editor, and immediately realize you can't live without **Claude Desktop** and **Claude Code** — the diff view, rewind, compact, subagents, Bash/Read/Edit tools, MCP, and extended thinking.
 
-Meanwhile, **Google Antigravity (`agy`)** gives you rock-solid access to **Gemini 4** (`Neon`, `Carbon`, `Hydrogen`, `Orchestrator`) and **Claude** models without random account bans, with generous context and local CLI authentication.
+Meanwhile, **Google Antigravity (`agy`)** gives you rock-solid access to **Gemini 4** (`Neon`, `Carbon`, `Helium`, `Hydrogen`, `Orchestrator`) and **Claude** models without random account bans, with generous context and local CLI authentication.
 
 **`agy-bridge` connects the two in 60 seconds.**
 
@@ -168,17 +168,17 @@ Want Claude Desktop's **Fable / Opus / Sonnet / Haiku** slots to route straight 
 Copy `.env.example` to `.env` — `agy-bridge` loads `.env` automatically on startup:
 
 ```env
-# Carbon -> Fable, Neon -> Opus, Hydrogen -> Sonnet, Hydrogen Low -> Haiku
+# Carbon -> Fable, Neon -> Opus, Helium -> Sonnet, Hydrogen Low -> Haiku
 # (Antigravity Orchestrator stays available as its own separate model)
-AGY_BRIDGE_MODEL_MAP={"fable":"gemini-4-carbon","opus":"gemini-4-neon","sonnet":"gemini-4-hydrogen","haiku":"gemini-4-hydrogen-low"}
-AGY_BRIDGE_DEFAULT_MODEL=gemini-4-hydrogen-medium
+AGY_BRIDGE_MODEL_MAP={"fable":"gemini-4-carbon","opus":"gemini-4-neon","sonnet":"gemini-helium","haiku":"gemini-4-hydrogen-low"}
+AGY_BRIDGE_DEFAULT_MODEL=gemini-helium-medium
 ```
 
 | Model selected in Claude UI | Actual backend model | Effort behavior |
 | --- | --- | --- |
 | **Fable 5.2** | `gemini-4-carbon` | Follows your Effort / Thinking slider |
 | **Opus 5.5** | `gemini-4-neon` | Follows your Effort / Thinking slider |
-| **Sonnet 5.5** | `gemini-4-hydrogen` | Follows your Effort / Thinking slider |
+| **Sonnet 5.5** | `gemini-helium` | Follows your Effort / Thinking slider |
 | **Haiku 5.5** | `gemini-4-hydrogen-low` | Always pinned to `low` for fast background tasks |
 | **Antigravity Orchestrator** | `gemini-pro-orchestrator-neon` | Dedicated orchestrator model |
 
@@ -205,7 +205,7 @@ Basic wrappers spawn a fresh CLI process on every message and re-send your entir
 <details>
 <summary><strong>Can I use Gemini 4 models inside Claude Code and Claude Desktop?</strong></summary>
 
-Yes. Gemini 4 (`Neon`, `Carbon`, `Hydrogen`) and `Antigravity Orchestrator` appear right in the model picker, and you can also map Claude's Fable / Opus / Sonnet / Haiku tiers to any Gemini 4 model via `AGY_BRIDGE_MODEL_MAP` in `.env`.
+Yes. Gemini 4 (`Neon`, `Carbon`, `Helium`, `Hydrogen`) and `Antigravity Orchestrator` appear right in the model picker, and you can also map Claude's Fable / Opus / Sonnet / Haiku tiers to any Gemini 4 model via `AGY_BRIDGE_MODEL_MAP` in `.env`.
 
 </details>
 
