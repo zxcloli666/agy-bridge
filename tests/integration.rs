@@ -1195,3 +1195,253 @@ async fn test_agy_proxy_env_propagates_with_loopback_bypass() {
         "Expected NO_PROXY to include custom hosts + loopback bypass, got: {txt}"
     );
 }
+
+#[tokio::test]
+async fn test_upstream_agy_compaction_restores_system_and_memory_cross_turn_and_mid_turn() {
+    let srv = TestServer::start(None).await;
+    let tools = json!([{
+        "name": "get_weather",
+        "description": "Get weather for a city",
+        "input_schema": {
+            "type": "object",
+            "properties": { "city": { "type": "string" } },
+            "required": ["city"]
+        }
+    }]);
+    let sys_prompt = "You are Claude Code. RULE_FROM_SYSTEM: Never skip cargo test.";
+    let turn0_user = "<system-reminder>Contents of MEMORY.md: RULE_FROM_MEMORY: Always preserve user preferences.</system-reminder>\nSIMULATE_HIGH_CONTEXT start task";
+
+    // Turn 1: establishes session at 450k / 500k context (approaching compaction!)
+    let r1: Value = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 512,
+            "system": sys_prompt,
+            "thinking": { "type": "enabled", "budget_tokens": 2048 },
+            "tools": tools,
+            "messages": [{"role": "user", "content": turn0_user}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let text1 = r1["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["type"] == "text")
+        .and_then(|b| b["text"].as_str())
+        .unwrap()
+        .to_string();
+
+    // Turn 2: warm reuse at 450k / 500k (>= 85%) -> MUST proactively refresh instructions & memory!
+    // Also simulates `agy` auto-compacting down to 55k during Turn 2!
+    let r2: Value = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 512,
+            "system": sys_prompt,
+            "thinking": { "type": "enabled", "budget_tokens": 2048 },
+            "tools": tools,
+            "messages": [
+                {"role": "user", "content": turn0_user},
+                {"role": "assistant", "content": text1},
+                {"role": "user", "content": "SIMULATE_AGY_COMPACT keep going"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let content2 = r2["content"].as_array().unwrap();
+    let thinking2 = content2
+        .iter()
+        .find(|b| b["type"] == "thinking")
+        .and_then(|b| b["thinking"].as_str())
+        .unwrap_or("");
+    let text2 = content2
+        .iter()
+        .find(|b| b["type"] == "text")
+        .and_then(|b| b["text"].as_str())
+        .unwrap()
+        .to_string();
+    assert!(
+        thinking2.contains("Proactively refreshed instructions & memory rules"),
+        "Expected proactive refresh thinking notice on Turn 2, got: {thinking2}"
+    );
+    assert!(
+        text2.contains("<restored_instructions_and_memory reason=\"approaching_compaction\">")
+            && text2.contains("RULE_FROM_SYSTEM")
+            && text2.contains("RULE_FROM_MEMORY"),
+        "Turn 2 must proactively receive instructions & memory before compaction, got: {text2}"
+    );
+
+    // Turn 3: warm reuse right after Turn 2 dropped 450k -> 55k -> MUST restore verbatim post-compaction!
+    let r3: Value = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 512,
+            "system": sys_prompt,
+            "thinking": { "type": "enabled", "budget_tokens": 2048 },
+            "tools": tools,
+            "messages": [
+                {"role": "user", "content": turn0_user},
+                {"role": "assistant", "content": text1},
+                {"role": "user", "content": "SIMULATE_AGY_COMPACT keep going"},
+                {"role": "assistant", "content": text2},
+                {"role": "user", "content": "Follow up after compaction"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let content3 = r3["content"].as_array().unwrap();
+    let thinking3 = content3
+        .iter()
+        .find(|b| b["type"] == "thinking")
+        .and_then(|b| b["thinking"].as_str())
+        .unwrap_or("");
+    let text3 = content3
+        .iter()
+        .find(|b| b["type"] == "text")
+        .and_then(|b| b["text"].as_str())
+        .unwrap()
+        .to_string();
+    assert!(
+        thinking3
+            .contains("Restored system instructions & memory rules after upstream agy compaction"),
+        "Expected post-compaction restore thinking notice on Turn 3, got: {thinking3}"
+    );
+    assert!(
+        text3.contains("<restored_instructions_and_memory reason=\"post_compaction\">")
+            && text3.contains("RULE_FROM_SYSTEM")
+            && text3.contains("RULE_FROM_MEMORY"),
+        "Turn 3 must restore system instructions & memory post-compaction, got: {text3}"
+    );
+
+    // Turn 4: normal warm reuse at low context -> NO redundant restoration (KV cache stays clean!)
+    // Also bump context back to 450k to set up mid-turn compaction test on Turn 5.
+    let r4: Value = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 512,
+            "system": sys_prompt,
+            "tools": tools,
+            "messages": [
+                {"role": "user", "content": turn0_user},
+                {"role": "assistant", "content": text1},
+                {"role": "user", "content": "SIMULATE_AGY_COMPACT keep going"},
+                {"role": "assistant", "content": text2},
+                {"role": "user", "content": "Follow up after compaction"},
+                {"role": "assistant", "content": text3},
+                {"role": "user", "content": "SIMULATE_HIGH_CONTEXT normal step"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let text4 = r4["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(
+        !text4.contains("<restored_instructions_and_memory"),
+        "Normal low-context warm turn must NOT inject redundant restoration, got: {text4}"
+    );
+
+    // Turn 5a: mid-turn compaction happens right before calling `get_weather`!
+    let r5a: Value = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 512,
+            "system": sys_prompt,
+            "thinking": { "type": "enabled", "budget_tokens": 2048 },
+            "tools": tools,
+            "messages": [
+                {"role": "user", "content": turn0_user},
+                {"role": "assistant", "content": text1},
+                {"role": "user", "content": "SIMULATE_AGY_COMPACT keep going"},
+                {"role": "assistant", "content": text2},
+                {"role": "user", "content": "Follow up after compaction"},
+                {"role": "assistant", "content": text3},
+                {"role": "user", "content": "SIMULATE_HIGH_CONTEXT normal step"},
+                {"role": "assistant", "content": text4},
+                {"role": "user", "content": "SIMULATE_MID_TURN_COMPACT_TOOL:get_weather"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r5a["stop_reason"], "tool_use", "unexpected r5a: {r5a}");
+    let tool_block = r5a["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["type"] == "tool_use")
+        .expect("missing tool_use block")
+        .clone();
+    let tool_use_id = tool_block["id"].as_str().unwrap().to_string();
+
+    // Turn 5b: client returns tool_result -> bridge MUST immediately append restored instructions & memory!
+    let r5b: Value = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 512,
+            "system": sys_prompt,
+            "tools": tools,
+            "messages": [
+                {"role": "user", "content": turn0_user},
+                {"role": "assistant", "content": text1},
+                {"role": "user", "content": "SIMULATE_AGY_COMPACT keep going"},
+                {"role": "assistant", "content": text2},
+                {"role": "user", "content": "Follow up after compaction"},
+                {"role": "assistant", "content": text3},
+                {"role": "user", "content": "SIMULATE_HIGH_CONTEXT normal step"},
+                {"role": "assistant", "content": text4},
+                {"role": "user", "content": "SIMULATE_MID_TURN_COMPACT_TOOL:get_weather"},
+                {"role": "assistant", "content": [tool_block]},
+                {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": tool_use_id,
+                    "content": "Rainy 18C"
+                }]}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r5b["stop_reason"], "end_turn", "unexpected r5b: {r5b}");
+    let text5b = r5b["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text5b.contains("Rainy 18C")
+            && text5b.contains("<restored_instructions_and_memory reason=\"mid_turn_compaction\">")
+            && text5b.contains("RULE_FROM_SYSTEM")
+            && text5b.contains("RULE_FROM_MEMORY"),
+        "Mid-turn tool_result must immediately restore system instructions & memory, got: {text5b}"
+    );
+}

@@ -21,6 +21,9 @@ pub struct SessionRecord {
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub total_cached_tokens: u64,
+    pub last_context_tokens: u64,
+    pub context_window_size: u64,
+    pub needs_memory_reinject: bool,
     pub created_at: String,
     pub last_used_at: String,
 }
@@ -88,7 +91,10 @@ impl Store {
                 total_cached_tokens INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 last_used_at TEXT NOT NULL,
-                messages_hash TEXT NOT NULL DEFAULT ''
+                messages_hash TEXT NOT NULL DEFAULT '',
+                last_context_tokens INTEGER NOT NULL DEFAULT 0,
+                context_window_size INTEGER NOT NULL DEFAULT 0,
+                needs_memory_reinject INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE INDEX IF NOT EXISTS idx_sessions_prefix_hash ON sessions(prefix_hash);
@@ -144,22 +150,37 @@ impl Store {
             "#,
         )?;
 
-        // Idempotent migration for existing databases created before `messages_hash` existed.
-        let has_messages_hash: bool = {
+        // Idempotent migrations for existing databases created before newer columns existed.
+        let existing_cols: std::collections::HashSet<String> = {
             let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
             let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
-            let mut found = false;
+            let mut set = std::collections::HashSet::new();
             for c in cols {
-                if c? == "messages_hash" {
-                    found = true;
-                    break;
-                }
+                set.insert(c?);
             }
-            found
+            set
         };
-        if !has_messages_hash {
+        if !existing_cols.contains("messages_hash") {
             conn.execute(
                 "ALTER TABLE sessions ADD COLUMN messages_hash TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        if !existing_cols.contains("last_context_tokens") {
+            conn.execute(
+                "ALTER TABLE sessions ADD COLUMN last_context_tokens INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !existing_cols.contains("context_window_size") {
+            conn.execute(
+                "ALTER TABLE sessions ADD COLUMN context_window_size INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !existing_cols.contains("needs_memory_reinject") {
+            conn.execute(
+                "ALTER TABLE sessions ADD COLUMN needs_memory_reinject INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
@@ -184,7 +205,8 @@ impl Store {
             r#"
             SELECT agy_session_id, prefix_hash, system_hash, tools_hash, model_id,
                    mcp_token, message_count, turn_count, total_input_tokens,
-                   total_output_tokens, total_cached_tokens, created_at, last_used_at
+                   total_output_tokens, total_cached_tokens, created_at, last_used_at,
+                   last_context_tokens, context_window_size, needs_memory_reinject
             FROM sessions
             WHERE prefix_hash = ?1 AND system_hash = ?2 AND tools_hash = ?3
             ORDER BY last_used_at DESC
@@ -209,7 +231,8 @@ impl Store {
             r#"
             SELECT agy_session_id, prefix_hash, system_hash, tools_hash, model_id,
                    mcp_token, message_count, turn_count, total_input_tokens,
-                   total_output_tokens, total_cached_tokens, created_at, last_used_at
+                   total_output_tokens, total_cached_tokens, created_at, last_used_at,
+                   last_context_tokens, context_window_size, needs_memory_reinject
             FROM sessions
             WHERE messages_hash = ?1
             ORDER BY last_used_at DESC
@@ -228,7 +251,8 @@ impl Store {
             r#"
             SELECT agy_session_id, prefix_hash, system_hash, tools_hash, model_id,
                    mcp_token, message_count, turn_count, total_input_tokens,
-                   total_output_tokens, total_cached_tokens, created_at, last_used_at
+                   total_output_tokens, total_cached_tokens, created_at, last_used_at,
+                   last_context_tokens, context_window_size, needs_memory_reinject
             FROM sessions
             WHERE agy_session_id = ?1
             "#,
@@ -299,7 +323,8 @@ impl Store {
             r#"
             SELECT agy_session_id, prefix_hash, system_hash, tools_hash, model_id,
                    mcp_token, message_count, turn_count, total_input_tokens,
-                   total_output_tokens, total_cached_tokens, created_at, last_used_at
+                   total_output_tokens, total_cached_tokens, created_at, last_used_at,
+                   last_context_tokens, context_window_size, needs_memory_reinject
             FROM sessions
             ORDER BY last_used_at DESC
             LIMIT ?1
@@ -311,6 +336,32 @@ impl Store {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    pub fn update_session_context_state(
+        &self,
+        agy_session_id: &str,
+        last_context_tokens: u64,
+        context_window_size: u64,
+        needs_memory_reinject: bool,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            UPDATE sessions
+            SET last_context_tokens = ?2,
+                context_window_size = CASE WHEN ?3 > 0 THEN ?3 ELSE context_window_size END,
+                needs_memory_reinject = ?4
+            WHERE agy_session_id = ?1
+            "#,
+            params![
+                agy_session_id,
+                last_context_tokens as i64,
+                context_window_size as i64,
+                if needs_memory_reinject { 1 } else { 0 }
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn delete_session(&self, agy_session_id: &str) -> Result<bool> {
@@ -810,6 +861,9 @@ fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
         total_cached_tokens: r.get::<_, i64>(10)? as u64,
         created_at: r.get(11)?,
         last_used_at: r.get(12)?,
+        last_context_tokens: r.get::<_, i64>(13)? as u64,
+        context_window_size: r.get::<_, i64>(14)? as u64,
+        needs_memory_reinject: r.get::<_, i64>(15)? != 0,
     })
 }
 
@@ -874,6 +928,22 @@ mod tests {
             .unwrap();
         assert_eq!(found2.turn_count, 2);
         assert_eq!(found2.total_cached_tokens, 900);
+
+        store
+            .update_session_context_state("sid-1", 62_000, 500_000, true)
+            .unwrap();
+        let found_ctx = store.get_session("sid-1").unwrap().unwrap();
+        assert_eq!(found_ctx.last_context_tokens, 62_000);
+        assert_eq!(found_ctx.context_window_size, 500_000);
+        assert!(found_ctx.needs_memory_reinject);
+
+        store
+            .update_session_context_state("sid-1", 75_000, 0, false)
+            .unwrap();
+        let found_ctx2 = store.get_session("sid-1").unwrap().unwrap();
+        assert_eq!(found_ctx2.last_context_tokens, 75_000);
+        assert_eq!(found_ctx2.context_window_size, 500_000);
+        assert!(!found_ctx2.needs_memory_reinject);
 
         store
             .record_request("sid-1", "claude-sonnet-4-6", false, 1000, 50, 0, 1200)

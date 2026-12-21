@@ -938,9 +938,32 @@ fn handle_session_update(
         "usage_update" => {
             let used = update.get("used").and_then(|v| v.as_u64()).unwrap_or(0);
             let size = update.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            debug!(
+                session_id = %session_id,
+                used,
+                size,
+                "ACP usage_update"
+            );
             Some(AcpSessionEvent::UsageUpdate { used, size })
         }
-        _ => None,
+        other => {
+            let lower = other.to_ascii_lowercase();
+            if lower.contains("compact") || lower.contains("checkpoint") {
+                info!(
+                    session_id = %session_id,
+                    session_update = %other,
+                    "ACP emitted explicit compaction/checkpoint session update"
+                );
+                Some(AcpSessionEvent::CompactionDetected(other.to_string()))
+            } else {
+                debug!(
+                    session_id = %session_id,
+                    session_update = %other,
+                    "Ignoring unhandled ACP sessionUpdate kind"
+                );
+                None
+            }
+        }
     };
 
     if let Some(ev) = event {

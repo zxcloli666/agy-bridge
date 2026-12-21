@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -73,9 +73,21 @@ struct TurnBroker {
     /// that holds active session-only notes, stores that source `agy_session_id` so we can
     /// record a compaction handoff snippet once the summary is generated.
     compaction_source_session_id: Option<String>,
+    /// Context size known BEFORE this turn started (used to detect upstream `agy` compaction drops).
+    initial_peak_context_tokens: u64,
+    /// Set mid-turn when upstream `agy` emits a sharp context drop or compaction event; consumed
+    /// on the very next `tool_result` (or persisted to `needs_memory_reinject` if no tool follows).
+    pending_compaction_reinject: AtomicBool,
+    /// True once instructions & memory were re-injected mid-turn after a compaction.
+    reinjected_during_turn: AtomicBool,
+    /// Final observed context state written by `spawn_turn_driver` and persisted by `persist_completion`.
+    final_context_tokens: AtomicU64,
+    final_context_window_size: AtomicU64,
+    needs_memory_reinject_after_turn: AtomicBool,
 }
 
 impl TurnBroker {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         agy_session_id: String,
         model_used: String,
@@ -84,6 +96,7 @@ impl TurnBroker {
         mcp_token: Option<String>,
         ephemeral: bool,
         compaction_source_session_id: Option<String>,
+        initial_peak_context_tokens: u64,
     ) -> Self {
         Self {
             agy_session_id,
@@ -99,6 +112,12 @@ impl TurnBroker {
             acc_tool_uses: Mutex::new(Vec::new()),
             ephemeral,
             compaction_source_session_id,
+            initial_peak_context_tokens,
+            pending_compaction_reinject: AtomicBool::new(false),
+            reinjected_during_turn: AtomicBool::new(false),
+            final_context_tokens: AtomicU64::new(initial_peak_context_tokens),
+            final_context_window_size: AtomicU64::new(0),
+            needs_memory_reinject_after_turn: AtomicBool::new(false),
         }
     }
 
@@ -250,6 +269,21 @@ impl ActiveTurnStream {
                 cached,
             ) {
                 warn!(error = %e, "Failed to persist session state in SQLite");
+            } else {
+                let ctx_tokens = self.broker.final_context_tokens.load(Ordering::SeqCst);
+                let win_size = self.broker.final_context_window_size.load(Ordering::SeqCst);
+                let needs_reinject = self
+                    .broker
+                    .needs_memory_reinject_after_turn
+                    .load(Ordering::SeqCst);
+                if let Err(e) = self.store.update_session_context_state(
+                    &self.agy_session_id,
+                    ctx_tokens,
+                    win_size,
+                    needs_reinject,
+                ) {
+                    warn!(error = %e, "Failed to persist session context/compaction state in SQLite");
+                }
             }
         }
 
@@ -283,6 +317,23 @@ impl Drop for ActiveTurnStream {
     }
 }
 
+/// Live per-session upstream context window tracking used to detect silent `agy`
+/// auto-compactions and automatically re-inject client system instructions + memory rules.
+#[derive(Debug, Clone, Default)]
+struct SessionContextState {
+    last_context_tokens: u64,
+    context_window_size: u64,
+    needs_memory_reinject: bool,
+    proactive_refreshed_at_peak: u64,
+}
+
+struct ReusedWarmSession {
+    session_id: String,
+    mcp_token: Option<String>,
+    mcp_rx: Option<mpsc::UnboundedReceiver<McpSessionEvent>>,
+    ctx_state: Option<SessionContextState>,
+}
+
 /// Core orchestration engine mapping Anthropic API calls to stateful `agy acp` sessions.
 pub struct BridgeEngine {
     pub config: Arc<Config>,
@@ -302,6 +353,8 @@ pub struct BridgeEngine {
     parked_turns: DashMap<String, Arc<TurnBroker>>,
     /// Active MCP token -> latest `agy_session_id` mapping.
     session_mcp_tokens: DashMap<String, String>,
+    /// Per-session upstream context token & compaction tracking.
+    session_context: DashMap<String, SessionContextState>,
     /// LRU order of currently open ACP sessions (evicts oldest idle session past cap to prevent MCP bloat).
     open_session_lru: Mutex<std::collections::VecDeque<String>>,
     /// Actual bound loopback port for internal MCP server URLs.
@@ -348,6 +401,7 @@ impl BridgeEngine {
             busy_sessions: DashMap::new(),
             parked_turns: DashMap::new(),
             session_mcp_tokens: DashMap::new(),
+            session_context: DashMap::new(),
             open_session_lru: Mutex::new(std::collections::VecDeque::new()),
             internal_port: Mutex::new(port),
         }
@@ -467,10 +521,59 @@ impl BridgeEngine {
                 broker.awaiting_tool_result.store(false, Ordering::SeqCst);
                 let rx = broker.attach_consumer().await;
 
+                // If upstream `agy` auto-compacted mid-turn before this tool_result came back,
+                // immediately restore `<system_instructions>`, CLAUDE.md, MEMORY.md, and active
+                // session notes alongside the tool_result so the next model step never runs blind!
+                let mid_turn_restored_memory = if broker
+                    .pending_compaction_reinject
+                    .swap(false, Ordering::SeqCst)
+                {
+                    let sys_text = req
+                        .system
+                        .as_ref()
+                        .map(SystemPrompt::to_plain_text)
+                        .unwrap_or_default();
+                    let split_idx = find_delta_split_index(&req.messages);
+                    let mut restored = build_restored_instructions_and_memory_block(
+                        &sys_text,
+                        &req.messages[..split_idx],
+                        "mid_turn_compaction",
+                    )
+                    .unwrap_or_default();
+                    if let Ok(active_notes) = self.store.list_session_notes(&broker.agy_session_id)
+                    {
+                        if !active_notes.is_empty() {
+                            restored.push_str(&format_session_memory_prompt_block(
+                                &active_notes,
+                                false,
+                            ));
+                        }
+                    }
+                    if restored.is_empty() {
+                        None
+                    } else {
+                        broker.reinjected_during_turn.store(true, Ordering::SeqCst);
+                        info!(
+                            session_id = %broker.agy_session_id,
+                            restored_bytes = restored.len(),
+                            "Re-injecting system instructions & memory mid-turn alongside tool_result after upstream compaction"
+                        );
+                        Some(restored)
+                    }
+                } else {
+                    None
+                };
+
                 let last_idx = extracted.tool_results.len() - 1;
                 for (idx, (tid, result)) in extracted.tool_results.into_iter().enumerate() {
                     let mut mcp_res = self.convert_tool_result_to_mcp(&result).await;
                     if idx == last_idx {
+                        if let Some(ref restored) = mid_turn_restored_memory {
+                            mcp_res.content.push(json!({
+                                "type": "text",
+                                "text": format!("\n\n{restored}")
+                            }));
+                        }
                         if !extracted.system_notifications.is_empty() {
                             let combined = extracted.system_notifications.join("\n\n");
                             info!(
@@ -634,11 +737,7 @@ impl BridgeEngine {
         let mut inherit_notes_from: Option<String> = None;
         let mut restored_notes_notice: Option<String> = None;
 
-        let mut reused_session: Option<(
-            String,
-            Option<String>,
-            Option<mpsc::UnboundedReceiver<McpSessionEvent>>,
-        )> = None;
+        let mut reused_session: Option<ReusedWarmSession> = None;
         if !prefix_msgs.is_empty() {
             let prefix_hash = compute_messages_hash(&system_hash, prefix_msgs);
             if let Ok(Some(rec)) =
@@ -675,7 +774,12 @@ impl BridgeEngine {
                                         prefix_msgs = prefix_msgs.len(),
                                         "Forked warm ACP session for ephemeral suggestion request (parent preserved)"
                                     );
-                                    reused_session = Some((forked.session_id, None, None));
+                                    reused_session = Some(ReusedWarmSession {
+                                        session_id: forked.session_id,
+                                        mcp_token: None,
+                                        mcp_rx: None,
+                                        ctx_state: None,
+                                    });
                                 }
                                 Err(e) => {
                                     warn!(
@@ -697,13 +801,33 @@ impl BridgeEngine {
                                     }
                                 }
                             }
+                            // Hydrate per-session upstream context tracking (in-memory preferred,
+                            // falling back to SQLite across restarts / idle eviction).
+                            let ctx_state = self
+                                .session_context
+                                .get(&rec.agy_session_id)
+                                .map(|s| s.clone())
+                                .unwrap_or_else(|| SessionContextState {
+                                    last_context_tokens: rec.last_context_tokens,
+                                    context_window_size: rec.context_window_size,
+                                    needs_memory_reinject: rec.needs_memory_reinject,
+                                    proactive_refreshed_at_peak: 0,
+                                });
                             info!(
                                 session_id = %rec.agy_session_id,
                                 prefix_msgs = prefix_msgs.len(),
                                 delta_msgs = delta_msgs.len(),
+                                last_ctx = ctx_state.last_context_tokens,
+                                window_size = ctx_state.context_window_size,
+                                needs_reinject = ctx_state.needs_memory_reinject,
                                 "Reusing warm ACP session (delta-only prompt for max cache hit)"
                             );
-                            reused_session = Some((rec.agy_session_id, mcp_tok, mcp_rx));
+                            reused_session = Some(ReusedWarmSession {
+                                session_id: rec.agy_session_id,
+                                mcp_token: mcp_tok,
+                                mcp_rx,
+                                ctx_state: Some(ctx_state),
+                            });
                         }
                     }
                 }
@@ -738,12 +862,74 @@ impl BridgeEngine {
         }
 
         let is_ephemeral_turn = is_ephemeral || (is_compaction && reused_session.is_none());
+        let mut memory_restore_notice: Option<String> = None;
+        let mut initial_peak_context_tokens: u64 = 0;
 
         let (agy_session_id, session_reused, mcp_token, mcp_event_rx, mut prompt_blocks) =
-            if let Some((sid, existing_mcp_token, mcp_rx)) = reused_session {
-                let blocks = self
+            if let Some(ReusedWarmSession {
+                session_id: sid,
+                mcp_token: existing_mcp_token,
+                mcp_rx,
+                ctx_state: ctx_opt,
+            }) = reused_session
+            {
+                let mut blocks = self
                     .build_delta_prompt_blocks(delta_msgs, req.tool_choice.as_ref())
                     .await?;
+
+                if let Some(mut ctx_state) = ctx_opt {
+                    initial_peak_context_tokens = ctx_state.last_context_tokens;
+                    if !is_ephemeral && !is_compaction {
+                        if ctx_state.needs_memory_reinject {
+                            if let Some(restored) = build_restored_instructions_and_memory_block(
+                                &system_text,
+                                prefix_msgs,
+                                "post_compaction",
+                            ) {
+                                info!(
+                                    session_id = %sid,
+                                    restored_bytes = restored.len(),
+                                    last_ctx = ctx_state.last_context_tokens,
+                                    "Re-injecting client system instructions & memory rules after upstream agy compaction"
+                                );
+                                blocks.insert(0, AcpPromptBlock::Text { text: restored });
+                                memory_restore_notice = Some(
+                                    "\n[Restored system instructions & memory rules after upstream agy compaction]\n"
+                                        .to_string(),
+                                );
+                            }
+                            ctx_state.needs_memory_reinject = false;
+                            ctx_state.proactive_refreshed_at_peak = 0;
+                            self.session_context.insert(sid.clone(), ctx_state);
+                        } else if should_proactively_refresh_memory(
+                            ctx_state.last_context_tokens,
+                            ctx_state.context_window_size,
+                            ctx_state.proactive_refreshed_at_peak,
+                        ) {
+                            if let Some(restored) = build_restored_instructions_and_memory_block(
+                                &system_text,
+                                prefix_msgs,
+                                "approaching_compaction",
+                            ) {
+                                info!(
+                                    session_id = %sid,
+                                    restored_bytes = restored.len(),
+                                    last_ctx = ctx_state.last_context_tokens,
+                                    window_size = ctx_state.context_window_size,
+                                    "Proactively refreshing client system instructions & memory rules before upstream agy compaction"
+                                );
+                                blocks.insert(0, AcpPromptBlock::Text { text: restored });
+                                memory_restore_notice = Some(
+                                    "\n[Proactively refreshed instructions & memory rules ahead of upstream compaction]\n"
+                                        .to_string(),
+                                );
+                            }
+                            ctx_state.proactive_refreshed_at_peak = ctx_state.last_context_tokens;
+                            self.session_context.insert(sid.clone(), ctx_state);
+                        }
+                    }
+                }
+
                 (sid, true, existing_mcp_token, mcp_rx, blocks)
             } else {
                 // Create a brand new ACP session with full system prompt + optional MCP tool server.
@@ -905,8 +1091,12 @@ impl BridgeEngine {
             mcp_token.clone(),
             is_ephemeral_turn,
             compaction_source_session_id,
+            initial_peak_context_tokens,
         ));
         let rx = broker.attach_consumer().await;
+        if let Some(notice) = memory_restore_notice {
+            broker.emit(TurnStreamItem::ThinkingDelta(notice)).await;
+        }
         if let Some(notice) = restored_notes_notice {
             broker.emit(TurnStreamItem::ThinkingDelta(notice)).await;
         }
@@ -1080,6 +1270,8 @@ impl BridgeEngine {
             let mut suppressed_rate_limit: Option<(String, u64)> = None;
             let mut suppressed_transport_error: Option<String> = None;
             let mut latest_context_used: u64 = 0;
+            let mut latest_context_size: u64 = 0;
+            let mut turn_peak_ctx: u64 = broker.initial_peak_context_tokens;
             let mut tool_rounds: u64 = 0;
 
             loop {
@@ -1226,9 +1418,50 @@ impl BridgeEngine {
                                     info!(session_id = %sid, tool = %name, status = %status, "ACP internal tool step");
                                 }
                             }
-                            Some(AcpSessionEvent::UsageUpdate { used, .. }) => {
+                            Some(AcpSessionEvent::UsageUpdate { used, size }) => {
+                                if size > 0 {
+                                    latest_context_size = size;
+                                }
                                 if used > 0 {
                                     latest_context_used = used;
+                                    if !broker.ephemeral && is_upstream_compaction_drop(turn_peak_ctx, used) {
+                                        warn!(
+                                            session_id = %sid,
+                                            prev_ctx = turn_peak_ctx,
+                                            new_ctx = used,
+                                            window_size = latest_context_size,
+                                            "Detected upstream agy auto-compaction mid-turn; arming instructions & memory restoration"
+                                        );
+                                        broker.pending_compaction_reinject.store(true, Ordering::SeqCst);
+                                        got_first_thought = true;
+                                        broker
+                                            .emit(TurnStreamItem::ThinkingDelta(format!(
+                                                "\n[Upstream agy compaction detected ({}k → {}k tokens) — restoring system instructions & memory rules]\n",
+                                                turn_peak_ctx / 1000,
+                                                used / 1000
+                                            )))
+                                            .await;
+                                        turn_peak_ctx = used;
+                                    } else {
+                                        turn_peak_ctx = turn_peak_ctx.max(used);
+                                    }
+                                }
+                            }
+                            Some(AcpSessionEvent::CompactionDetected(kind)) => {
+                                if !broker.ephemeral {
+                                    warn!(
+                                        session_id = %sid,
+                                        event = %kind,
+                                        "Upstream agy reported session compaction; arming instructions & memory restoration"
+                                    );
+                                    broker.pending_compaction_reinject.store(true, Ordering::SeqCst);
+                                    got_first_thought = true;
+                                    broker
+                                        .emit(TurnStreamItem::ThinkingDelta(
+                                            "\n[Upstream agy compaction detected — restoring system instructions & memory rules]\n"
+                                                .to_string(),
+                                        ))
+                                        .await;
                                 }
                             }
                             None => {
@@ -1300,8 +1533,40 @@ impl BridgeEngine {
                                     got_first_thought = true;
                                     broker.emit(TurnStreamItem::ThinkingDelta(thought)).await;
                                 }
-                                AcpSessionEvent::UsageUpdate { used, .. } if used > 0 => {
-                                    latest_context_used = used;
+                                AcpSessionEvent::UsageUpdate { used, size } => {
+                                    if size > 0 {
+                                        latest_context_size = size;
+                                    }
+                                    if used > 0 {
+                                        latest_context_used = used;
+                                        if !broker.ephemeral
+                                            && is_upstream_compaction_drop(turn_peak_ctx, used)
+                                        {
+                                            warn!(
+                                                session_id = %sid,
+                                                prev_ctx = turn_peak_ctx,
+                                                new_ctx = used,
+                                                window_size = latest_context_size,
+                                                "Detected upstream agy auto-compaction in buffered turn events; arming instructions & memory restoration"
+                                            );
+                                            broker
+                                                .pending_compaction_reinject
+                                                .store(true, Ordering::SeqCst);
+                                            turn_peak_ctx = used;
+                                        } else {
+                                            turn_peak_ctx = turn_peak_ctx.max(used);
+                                        }
+                                    }
+                                }
+                                AcpSessionEvent::CompactionDetected(kind) if !broker.ephemeral => {
+                                    warn!(
+                                        session_id = %sid,
+                                        event = %kind,
+                                        "Upstream agy reported session compaction in buffered events; arming instructions & memory restoration"
+                                    );
+                                    broker
+                                        .pending_compaction_reinject
+                                        .store(true, Ordering::SeqCst);
                                 }
                                 _ => {}
                             }
@@ -1374,6 +1639,69 @@ impl BridgeEngine {
                             let stop_reason = map_acp_stop_reason(&res.stop_reason);
                             let usage =
                                 normalize_turn_usage(&res.usage, latest_context_used, tool_rounds);
+                            if !broker.ephemeral {
+                                let observed_ctx = if latest_context_used > 0 {
+                                    latest_context_used
+                                } else {
+                                    usage
+                                        .input_tokens
+                                        .saturating_add(usage.cache_read_input_tokens.unwrap_or(0))
+                                };
+                                let drop_at_end =
+                                    is_upstream_compaction_drop(turn_peak_ctx, observed_ctx);
+                                if drop_at_end {
+                                    warn!(
+                                        session_id = %sid,
+                                        prev_ctx = turn_peak_ctx,
+                                        new_ctx = observed_ctx,
+                                        window_size = latest_context_size,
+                                        "Detected upstream agy auto-compaction at turn completion; arming instructions & memory restoration for next turn"
+                                    );
+                                }
+                                let still_pending =
+                                    broker.pending_compaction_reinject.load(Ordering::SeqCst)
+                                        || drop_at_end;
+                                let reinjected_mid_turn =
+                                    broker.reinjected_during_turn.load(Ordering::SeqCst);
+
+                                let prev_state = engine
+                                    .session_context
+                                    .get(&sid)
+                                    .map(|s| s.clone())
+                                    .unwrap_or_default();
+                                let new_ctx = if observed_ctx > 0 {
+                                    observed_ctx
+                                } else {
+                                    prev_state.last_context_tokens
+                                };
+                                let new_win = if latest_context_size > 0 {
+                                    latest_context_size
+                                } else {
+                                    prev_state.context_window_size
+                                };
+                                let new_proactive_peak = if still_pending || reinjected_mid_turn {
+                                    0
+                                } else {
+                                    prev_state.proactive_refreshed_at_peak
+                                };
+
+                                engine.session_context.insert(
+                                    sid.clone(),
+                                    SessionContextState {
+                                        last_context_tokens: new_ctx,
+                                        context_window_size: new_win,
+                                        needs_memory_reinject: still_pending,
+                                        proactive_refreshed_at_peak: new_proactive_peak,
+                                    },
+                                );
+                                broker.final_context_tokens.store(new_ctx, Ordering::SeqCst);
+                                broker
+                                    .final_context_window_size
+                                    .store(new_win, Ordering::SeqCst);
+                                broker
+                                    .needs_memory_reinject_after_turn
+                                    .store(still_pending, Ordering::SeqCst);
+                            }
                             broker
                                 .emit(TurnStreamItem::Finished {
                                     stop_reason,
@@ -1615,7 +1943,7 @@ impl BridgeEngine {
         // Keep total cold-start prompt safely under `agy acp`'s ~256 KiB single-prompt cap
         // so `agy` never silently truncates the tail (`<truncated N bytes>`) and drops the
         // recent context + user's current question.
-        let history_budget = MAX_BOOTSTRAP_PROMPT_BYTES
+        let mut history_budget = MAX_BOOTSTRAP_PROMPT_BYTES
             .saturating_sub(
                 sys_prefix_bytes
                     .saturating_add(current_bytes)
@@ -1623,10 +1951,33 @@ impl BridgeEngine {
             )
             .max(16_000);
 
-        let (transcript, kept_indices, original_bytes, omitted_turns) =
+        let (mut transcript, mut kept_indices, original_bytes, mut omitted_turns) =
             build_budgeted_history_transcript(history_msgs, history_budget);
 
+        // If cold-start compaction shortened or omitted older turns (including Turn 0's CLAUDE.md /
+        // MEMORY.md reminders or earlier-read memory files), preserve those persistent rules/memory
+        // blocks verbatim in a dedicated block so cold-start compaction NEVER drops rules!
+        let mut preserved_memory_block: Option<String> = None;
         if omitted_turns > 0 || transcript.len() < original_bytes {
+            let mem_cap = (history_budget / 3).clamp(12_000, 48_000);
+            if let Some(mem_block) =
+                build_missing_persistent_memory_block(history_msgs, &transcript, mem_cap)
+            {
+                let reduced_budget = history_budget.saturating_sub(mem_block.len()).max(16_000);
+                if reduced_budget < history_budget {
+                    history_budget = reduced_budget;
+                    let (t2, k2, _, o2) =
+                        build_budgeted_history_transcript(history_msgs, history_budget);
+                    transcript = t2;
+                    kept_indices = k2;
+                    omitted_turns = o2;
+                }
+                info!(
+                    memory_bytes = mem_block.len(),
+                    "Preserved persistent rules & memory blocks verbatim during cold-start history compaction"
+                );
+                preserved_memory_block = Some(mem_block);
+            }
             info!(
                 original_bytes,
                 final_bytes = transcript.len(),
@@ -1653,7 +2004,10 @@ impl BridgeEngine {
             }
         }
 
-        let mut final_blocks = Vec::with_capacity(1 + attachments.len() + current_blocks.len());
+        let mut final_blocks = Vec::with_capacity(2 + attachments.len() + current_blocks.len());
+        if let Some(mem_block) = preserved_memory_block {
+            final_blocks.push(AcpPromptBlock::Text { text: mem_block });
+        }
         final_blocks.push(AcpPromptBlock::Text { text: transcript });
         final_blocks.extend(attachments);
         final_blocks.extend(current_blocks);
@@ -2219,7 +2573,7 @@ fn build_bridge_system_prompt(
     } else if !allow_builtin_tools {
         if tools.is_empty() {
             short_append.push(
-                "API Bridge Mode: Answer directly as a conversational assistant following `<system_instructions>`. NEVER call any built-in Antigravity tools (no read_file, write_file, edit_file, run_command, list_dir, find_by_name, grep_search, search_web, read_url_content, invoke_subagent, run_workflow, swarm, update_steps, schedule, or ask_question).".to_string(),
+                "API Bridge Mode: Answer directly as a conversational assistant following `<system_instructions>`. NEVER call any built-in Antigravity tools (no read_file, write_file, edit_file, run_command, list_dir, find_by_name, grep_search, search_web, read_url_content, invoke_subagent, run_workflow, swarm, update_steps, schedule, or ask_question). Memory & Rules Persistence: Treat all rules in `<system_instructions>`, `CLAUDE.md`, `MEMORY.md`, `<persistent_rules_and_memory>`, and `<restored_instructions_and_memory>` as strict, authoritative rules for the entire session; if context compaction occurs, preserve all user/project rules and follow any restored instructions/memory block.".to_string(),
             );
         } else {
             let srv = mcp_server_name.unwrap_or("client");
@@ -2253,8 +2607,13 @@ fn build_bridge_system_prompt(
             } else {
                 ""
             };
+            let compaction_persistence_rule = if is_structured_json {
+                ""
+            } else {
+                " Memory & Rules Persistence: Treat all rules in `<system_instructions>`, `CLAUDE.md`, `MEMORY.md`, `<persistent_rules_and_memory>`, and `<restored_instructions_and_memory>` as strict, authoritative rules for the entire session; if context compaction/summarization occurs, preserve all user/project rules and strictly follow any restored instructions/memory block."
+            };
             short_append.push(format!(
-                "API Bridge Mode: Follow `<system_instructions>` as your primary persona. NEVER call any built-in Antigravity tools (no read_file, write_file, edit_file, run_command, list_dir, find_by_name, grep_search, search_web, read_url_content, invoke_subagent, run_workflow, swarm, update_steps, schedule, or ask_question). Only call client tools via MCP server `{srv}` ({names}).{pacing_rule}{orchestrator_rule}{session_memory_rule}"
+                "API Bridge Mode: Follow `<system_instructions>` as your primary persona. NEVER call any built-in Antigravity tools (no read_file, write_file, edit_file, run_command, list_dir, find_by_name, grep_search, search_web, read_url_content, invoke_subagent, run_workflow, swarm, update_steps, schedule, or ask_question). Only call client tools via MCP server `{srv}` ({names}).{pacing_rule}{orchestrator_rule}{session_memory_rule}{compaction_persistence_rule}"
             ));
         }
     }
@@ -2654,6 +3013,395 @@ fn strip_system_reminders(input: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Minimum prior context size before a sharp drop is classified as upstream `agy` auto-compaction.
+const COMPACTION_DROP_MIN_PREV_TOKENS: u64 = 30_000;
+/// Minimum absolute token drop required to classify as upstream `agy` auto-compaction.
+const COMPACTION_DROP_MIN_DELTA_TOKENS: u64 = 15_000;
+/// Safe byte ceilings for restoring `<system_instructions>`, `CLAUDE.md`, and `MEMORY.md` after compaction.
+const MAX_RESTORED_MEMORY_BYTES: usize = 120_000;
+const MAX_RESTORED_READ_FILES_BYTES: usize = 48_000;
+const MAX_SINGLE_READ_FILE_BYTES: usize = 12_000;
+
+/// Returns `true` when `new_ctx` dropped sharply from `prev_ctx`, signaling that upstream `agy`
+/// auto-compacted its session trajectory (dropping Turn 1's `<system_instructions>` and `CLAUDE.md`/`MEMORY.md`).
+pub fn is_upstream_compaction_drop(prev_ctx: u64, new_ctx: u64) -> bool {
+    if prev_ctx < COMPACTION_DROP_MIN_PREV_TOKENS || new_ctx == 0 || new_ctx >= prev_ctx {
+        return false;
+    }
+    let dropped = prev_ctx.saturating_sub(new_ctx);
+    dropped >= COMPACTION_DROP_MIN_DELTA_TOKENS && new_ctx < (prev_ctx * 80) / 100
+}
+
+/// Returns `true` when the warm session is approaching upstream `agy`'s auto-compaction ceiling
+/// so we proactively refresh instructions & memory into recent (uncompacted) turns.
+pub fn should_proactively_refresh_memory(
+    last_ctx: u64,
+    window_size: u64,
+    last_proactive_peak: u64,
+) -> bool {
+    if last_ctx < 40_000 || window_size == 0 {
+        return false;
+    }
+    if last_proactive_peak > 0 && last_ctx < last_proactive_peak.saturating_add(40_000) {
+        return false;
+    }
+    let pct_threshold = (window_size * 85) / 100;
+    // For 1M-window models (e.g. Gemini 4 Neon), `agy` commonly auto-compacts around ~480k-500k
+    // even when `usage_update.size` reports 1,000,000; guard at 430k as well as 85%.
+    let threshold = if window_size > 600_000 {
+        pct_threshold.min(430_000)
+    } else {
+        pct_threshold
+    };
+    last_ctx >= threshold
+}
+
+fn extract_tagged_blocks(input: &str, open_tag: &str, close_tag: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = input;
+    while let Some(start) = rest.find(open_tag) {
+        let after_start = &rest[start + open_tag.len()..];
+        if let Some(end) = after_start.find(close_tag) {
+            let inner = after_start[..end].trim();
+            if !inner.is_empty() {
+                out.push(inner.to_string());
+            }
+            rest = &after_start[end + close_tag.len()..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn looks_like_persistent_rule_or_memory(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("claude.md")
+        || lower.contains("memory.md")
+        || lower.contains("agents.md")
+        || lower.contains("gemini.md")
+        || lower.contains("claudemd")
+        || lower.contains("auto memory")
+        || lower.contains("auto-memory")
+        || lower.contains(".claude/rules")
+        || lower.contains(".agents/rules")
+        || lower.contains("project instructions")
+        || lower.contains("global instructions")
+        || lower.contains("user's private")
+        || lower.contains("user_memories")
+        || lower.contains("user memories")
+        || lower.contains("persistent memory")
+        || lower.contains("/memory/")
+}
+
+pub fn is_memory_or_rule_path(path: &str) -> bool {
+    let norm = path.trim().replace('\\', "/").to_ascii_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    let filename = norm.rsplit('/').next().unwrap_or("");
+    if matches!(
+        filename,
+        "claude.md" | "claude.local.md" | "memory.md" | "agents.md" | "gemini.md"
+    ) {
+        return true;
+    }
+    let is_doc = filename.ends_with(".md") || filename.ends_with(".txt");
+    is_doc
+        && (norm.contains("/.claude/rules/")
+            || norm.starts_with(".claude/rules/")
+            || norm.contains("/.agents/rules/")
+            || norm.starts_with(".agents/rules/")
+            || norm.contains("/memory/")
+            || norm.starts_with("memory/"))
+}
+
+/// Extracts persistent rules & memory content from prior conversation turns:
+/// 1) `<system-reminder>` and explicit memory tags from `messages[0]` (plus rule/memory reminders
+///    injected in later turns, e.g. nested subdirectory `CLAUDE.md` files), deduplicated.
+/// 2) Latest contents of any `CLAUDE.md` / `MEMORY.md` / `.claude/rules/*.md` / `memory/*.md`
+///    files read or written via client tools earlier in the conversation.
+fn extract_persistent_memory_and_rule_sections(
+    messages: &[Message],
+) -> (Vec<String>, Vec<(String, String)>) {
+    let mut seen_reminders: HashSet<String> = HashSet::new();
+    let mut reminders: Vec<String> = Vec::new();
+    let mut pending_reads: HashMap<String, String> = HashMap::new();
+    let mut file_order: Vec<String> = Vec::new();
+    let mut file_contents: HashMap<String, String> = HashMap::new();
+
+    let mut push_reminder = |body: String| {
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if seen_reminders.insert(trimmed.to_string()) {
+            reminders.push(trimmed.to_string());
+        }
+    };
+
+    let mut record_file = |path: String, content: String| {
+        let cleaned = strip_system_reminders(&content);
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !file_contents.contains_key(&path) {
+            file_order.push(path.clone());
+        }
+        file_contents.insert(path, trimmed.to_string());
+    };
+
+    for (idx, msg) in messages.iter().enumerate() {
+        for block in msg.content.into_blocks() {
+            match block {
+                ContentBlock::Text { text, .. } => {
+                    for rem in
+                        extract_tagged_blocks(&text, "<system-reminder>", "</system-reminder>")
+                    {
+                        if idx == 0 || looks_like_persistent_rule_or_memory(&rem) {
+                            push_reminder(rem);
+                        }
+                    }
+                    for (open, close) in [
+                        ("<memory>", "</memory>"),
+                        ("<userMemories>", "</userMemories>"),
+                        ("<user_memories>", "</user_memories>"),
+                        ("<claudeMd>", "</claudeMd>"),
+                    ] {
+                        for tagged in extract_tagged_blocks(&text, open, close) {
+                            push_reminder(tagged);
+                        }
+                    }
+                }
+                ContentBlock::ToolUse {
+                    id, name, input, ..
+                } => {
+                    let lower_name = name.to_ascii_lowercase();
+                    let path_opt = input
+                        .get("file_path")
+                        .or_else(|| input.get("path"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(path) = path_opt {
+                        if is_memory_or_rule_path(path) {
+                            if matches!(
+                                lower_name.as_str(),
+                                "read" | "read_file" | "view" | "view_file"
+                            ) {
+                                pending_reads.insert(id, path.to_string());
+                            } else if matches!(lower_name.as_str(), "write" | "write_file") {
+                                if let Some(content) = input.get("content").and_then(|v| v.as_str())
+                                {
+                                    record_file(path.to_string(), content.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                    ..
+                } if !is_error.unwrap_or(false) => {
+                    if let Some(path) = pending_reads.remove(&tool_use_id) {
+                        let body = tool_result_to_text(content.as_ref());
+                        record_file(path, body);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let files = file_order
+        .into_iter()
+        .filter_map(|p| file_contents.remove(&p).map(|c| (p, c)))
+        .collect();
+
+    (reminders, files)
+}
+
+/// Builds a `<restored_instructions_and_memory>` block combining:
+/// 1) Persistent rules/memory `<system-reminder>` blocks (`CLAUDE.md`, `MEMORY.md`, etc.)
+/// 2) Any `CLAUDE.md` / `MEMORY.md` / `memory/*.md` / `.claude/rules/*.md` files read or written earlier
+/// 3) The client's full sanitized `req.system` (`<system_instructions>`)
+///
+/// Priority order preserves rules & memory first if the combined payload exceeds `MAX_RESTORED_MEMORY_BYTES`.
+pub fn build_restored_instructions_and_memory_block(
+    system_text: &str,
+    prefix_msgs: &[Message],
+    reason: &str,
+) -> Option<String> {
+    let cleaned_system = sanitize_client_system_prompt(system_text);
+    let (reminders, files) = extract_persistent_memory_and_rule_sections(prefix_msgs);
+
+    if cleaned_system.is_empty() && reminders.is_empty() && files.is_empty() {
+        return None;
+    }
+
+    let header = match reason {
+        "approaching_compaction" => format!(
+            "<restored_instructions_and_memory reason=\"{reason}\">\n\
+             IMPORTANT: This session is approaching upstream context compaction, which may drop earlier turns (including Turn 1's system prompt, CLAUDE.md, and MEMORY.md). \
+             The authoritative system instructions, project rules, and memory below are refreshed verbatim so they remain active in recent context. Strictly follow EVERY rule below.\n"
+        ),
+        _ => format!(
+            "<restored_instructions_and_memory reason=\"{reason}\">\n\
+             CRITICAL: Upstream session context compaction occurred and removed earlier turns (including Turn 1's system prompt, CLAUDE.md, and MEMORY.md). \
+             The authoritative system instructions, project rules, and memory below are restored verbatim from the client. You MUST strictly obey EVERY rule and constraint below for this turn and all subsequent turns.\n"
+        ),
+    };
+    const FOOTER: &str = "\n</restored_instructions_and_memory>";
+
+    let mut remaining = MAX_RESTORED_MEMORY_BYTES
+        .saturating_sub(header.len() + FOOTER.len())
+        .max(8_000);
+
+    // 1. Highest priority: persistent rules & memory reminders (CLAUDE.md / MEMORY.md / rules)
+    let mut reminders_section = String::new();
+    if !reminders.is_empty() {
+        let mut inner = String::new();
+        for rem in &reminders {
+            let entry = format!("<system-reminder>\n{rem}\n</system-reminder>\n");
+            if inner.len() + entry.len() + 64 <= remaining {
+                inner.push_str(&entry);
+            } else {
+                let avail = remaining.saturating_sub(inner.len() + 64);
+                if avail >= 512 {
+                    let capped = compact_head_tail(rem, avail);
+                    inner.push_str(&format!(
+                        "<system-reminder>\n{capped}\n</system-reminder>\n"
+                    ));
+                }
+                break;
+            }
+        }
+        if !inner.is_empty() {
+            reminders_section =
+                format!("\n<persistent_rules_and_memory>\n{inner}</persistent_rules_and_memory>\n");
+            remaining = remaining.saturating_sub(reminders_section.len());
+        }
+    }
+
+    // 2. Second priority: earlier-read or written memory/rule files (e.g. memory/*.md, CLAUDE.md)
+    let mut files_section = String::new();
+    if !files.is_empty() && remaining > 1_024 {
+        let files_budget = remaining.min(MAX_RESTORED_READ_FILES_BYTES);
+        let mut inner = String::new();
+        for (path, content) in &files {
+            let body = compact_head_tail(content, MAX_SINGLE_READ_FILE_BYTES);
+            let entry = format!("<memory_file path=\"{path}\">\n{body}\n</memory_file>\n");
+            if inner.len() + entry.len() + 64 <= files_budget {
+                inner.push_str(&entry);
+            } else {
+                let avail = files_budget.saturating_sub(inner.len() + 128);
+                if avail >= 512 {
+                    let capped = compact_head_tail(&body, avail);
+                    inner.push_str(&format!(
+                        "<memory_file path=\"{path}\">\n{capped}\n</memory_file>\n"
+                    ));
+                }
+                break;
+            }
+        }
+        if !inner.is_empty() {
+            files_section = format!("\n<restored_memory_files>\n{inner}</restored_memory_files>\n");
+            remaining = remaining.saturating_sub(files_section.len());
+        }
+    }
+
+    // 3. Third priority: full client system prompt (`req.system`)
+    let mut system_section = String::new();
+    if !cleaned_system.is_empty() && remaining > 512 {
+        let body = if cleaned_system.len() + 64 <= remaining {
+            cleaned_system
+        } else {
+            compact_head_tail(&cleaned_system, remaining.saturating_sub(64))
+        };
+        system_section = format!("\n<system_instructions>\n{body}\n</system_instructions>\n");
+    }
+
+    let mut out = String::with_capacity(
+        header.len()
+            + system_section.len()
+            + reminders_section.len()
+            + files_section.len()
+            + FOOTER.len(),
+    );
+    out.push_str(&header);
+    out.push_str(&system_section);
+    out.push_str(&reminders_section);
+    out.push_str(&files_section);
+    out.push_str(FOOTER);
+    Some(out)
+}
+
+/// Used during cold-start bootstrap history compaction: preserves any persistent rules/memory
+/// blocks from `history_msgs` that were truncated or omitted from `transcript`.
+fn build_missing_persistent_memory_block(
+    history_msgs: &[Message],
+    transcript: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    let (reminders, files) = extract_persistent_memory_and_rule_sections(history_msgs);
+    let missing_reminders: Vec<&String> = reminders
+        .iter()
+        .filter(|r| !transcript.contains(r.as_str()))
+        .collect();
+    let missing_files: Vec<&(String, String)> = files
+        .iter()
+        .filter(|(_, content)| !transcript.contains(content.as_str()))
+        .collect();
+
+    if missing_reminders.is_empty() && missing_files.is_empty() {
+        return None;
+    }
+
+    const OPEN: &str = "<persistent_rules_and_memory>\nThe following rules and memory entries from earlier in the conversation are preserved verbatim:\n";
+    const CLOSE: &str = "</persistent_rules_and_memory>\n";
+    let mut remaining = max_bytes.saturating_sub(OPEN.len() + CLOSE.len());
+    if remaining < 512 {
+        return None;
+    }
+
+    let mut body = String::new();
+    for rem in missing_reminders {
+        let entry = format!("<system-reminder>\n{rem}\n</system-reminder>\n");
+        if entry.len() <= remaining {
+            body.push_str(&entry);
+            remaining -= entry.len();
+        } else if remaining >= 512 {
+            let capped = compact_head_tail(rem, remaining.saturating_sub(48));
+            body.push_str(&format!(
+                "<system-reminder>\n{capped}\n</system-reminder>\n"
+            ));
+            remaining = 0;
+            break;
+        }
+    }
+    for (path, content) in missing_files {
+        if remaining < 512 {
+            break;
+        }
+        let capped = compact_head_tail(content, MAX_SINGLE_READ_FILE_BYTES.min(remaining));
+        let entry = format!("<memory_file path=\"{path}\">\n{capped}\n</memory_file>\n");
+        if entry.len() <= remaining {
+            body.push_str(&entry);
+            remaining -= entry.len();
+        } else {
+            break;
+        }
+    }
+
+    if body.is_empty() {
+        return None;
+    }
+    Some(format!("{OPEN}{body}{CLOSE}"))
 }
 
 pub fn compute_system_hash(
@@ -3858,5 +4606,147 @@ mod tests {
         assert!(!detect_upstream_transport_error_text(
             "API error: transport error (ResourceExhausted, HTTP 429): quota exceeded"
         ));
+    }
+
+    #[test]
+    fn upstream_compaction_drop_detection_matches_real_drops_without_false_positives() {
+        // Real compaction drops observed in production sessions
+        assert!(is_upstream_compaction_drop(506_417, 63_558));
+        assert!(is_upstream_compaction_drop(149_305, 50_754));
+        assert!(is_upstream_compaction_drop(78_382, 60_542));
+        assert!(is_upstream_compaction_drop(363_634, 182_023));
+
+        // Non-compaction cases (growth, tiny sessions, minor jitter, zero)
+        assert!(!is_upstream_compaction_drop(100_000, 110_000));
+        assert!(!is_upstream_compaction_drop(100_000, 95_000));
+        assert!(!is_upstream_compaction_drop(100_000, 86_000));
+        assert!(!is_upstream_compaction_drop(20_000, 4_000));
+        assert!(!is_upstream_compaction_drop(500_000, 0));
+    }
+
+    #[test]
+    fn proactive_refresh_triggers_near_ceiling_and_debounces() {
+        // 500k ceiling -> threshold 425k
+        assert!(!should_proactively_refresh_memory(300_000, 500_000, 0));
+        assert!(should_proactively_refresh_memory(430_000, 500_000, 0));
+        // Debounced within +40k of previous proactive refresh
+        assert!(!should_proactively_refresh_memory(
+            450_000, 500_000, 430_000
+        ));
+        // Fires again if context grew another >=40k without compacting
+        assert!(should_proactively_refresh_memory(475_000, 500_000, 430_000));
+
+        // 1M window still guards at 430k because agy commonly compacts around ~500k
+        assert!(!should_proactively_refresh_memory(350_000, 1_000_000, 0));
+        assert!(should_proactively_refresh_memory(435_000, 1_000_000, 0));
+
+        // Unknown window size -> never blindly fires
+        assert!(!should_proactively_refresh_memory(450_000, 0, 0));
+    }
+
+    #[test]
+    fn restored_memory_block_preserves_system_claudemd_memorymd_and_read_memory_files() {
+        let system = "x-anthropic-billing-header: cc_version=2.1\n\nYou are Claude Code. ALWAYS run cargo test.";
+        let messages = vec![
+            Message {
+                role: "user".into(),
+                content: MessageContent::Text(
+                    "<system-reminder>Contents of /repo/CLAUDE.md: Rule 1 — never force push.</system-reminder>\n\
+                     <system-reminder>Contents of ~/.claude/projects/x/memory/MEMORY.md: - [Feedback](feedback_db.md)</system-reminder>\n\
+                     Initial user task: fix auth bug."
+                        .into(),
+                ),
+            },
+            Message {
+                role: "assistant".into(),
+                content: MessageContent::Blocks(vec![
+                    ContentBlock::ToolUse {
+                        id: "tu_read_mem".into(),
+                        name: "Read".into(),
+                        input: json!({"file_path": "/Users/dev/.claude/projects/x/memory/feedback_db.md"}),
+                        cache_control: None,
+                    },
+                    ContentBlock::ToolUse {
+                        id: "tu_read_code".into(),
+                        name: "Read".into(),
+                        input: json!({"file_path": "/repo/src/main.rs"}),
+                        cache_control: None,
+                    },
+                ]),
+            },
+            Message {
+                role: "user".into(),
+                content: MessageContent::Blocks(vec![
+                    ContentBlock::ToolResult {
+                        tool_use_id: "tu_read_mem".into(),
+                        content: Some(ToolResultContent::Text(
+                            "Never mock Postgres in integration tests.\n<system-reminder>malware check</system-reminder>".into(),
+                        )),
+                        is_error: Some(false),
+                        cache_control: None,
+                    },
+                    ContentBlock::ToolResult {
+                        tool_use_id: "tu_read_code".into(),
+                        content: Some(ToolResultContent::Text("fn main() {}".into())),
+                        is_error: Some(false),
+                        cache_control: None,
+                    },
+                    ContentBlock::Text {
+                        text: "<system-reminder>Remember to use TodoWrite</system-reminder>\n\
+                               <system-reminder>Contents of /repo/backend/CLAUDE.md: Always use sqlx migrations.</system-reminder>"
+                            .into(),
+                        cache_control: None,
+                    },
+                ]),
+            },
+        ];
+
+        let restored =
+            build_restored_instructions_and_memory_block(system, &messages, "post_compaction")
+                .expect("should build restored block");
+
+        assert!(restored.contains("ALWAYS run cargo test."));
+        assert!(!restored.contains("x-anthropic-billing-header"));
+        assert!(restored.contains("Rule 1 — never force push."));
+        assert!(restored.contains("feedback_db.md"));
+        assert!(restored.contains("Never mock Postgres in integration tests."));
+        assert!(restored.contains("Always use sqlx migrations."));
+        // Must NOT re-inject old Turn 1 task, unrelated source files, or transient TodoWrite nudges
+        assert!(!restored.contains("Initial user task: fix auth bug."));
+        assert!(!restored.contains("fn main() {}"));
+        assert!(!restored.contains("Remember to use TodoWrite"));
+        assert!(!restored.contains("malware check"));
+    }
+
+    #[test]
+    fn cold_start_bootstrap_rescues_truncated_claudemd_and_memorymd() {
+        let mut history = Vec::new();
+        history.push(Message {
+            role: "user".into(),
+            content: MessageContent::Text(format!(
+                "<system-reminder>Contents of CLAUDE.md:\n{}CRITICAL_MIDDLE_RULE: never commit .env\n{}</system-reminder>\nStart working.",
+                "Rule head filler line 1234567890.\n".repeat(150),
+                "Rule tail filler line 1234567890.\n".repeat(150)
+            )),
+        });
+        for i in 1..40 {
+            history.push(Message {
+                role: if i % 2 == 1 { "assistant" } else { "user" }.into(),
+                content: MessageContent::Text(format!(
+                    "Turn #{i}: {}",
+                    "verbose_output_payload ".repeat(400)
+                )),
+            });
+        }
+
+        let (transcript, _, original_bytes, _) =
+            build_budgeted_history_transcript(&history, 40_000);
+        assert!(transcript.len() < original_bytes);
+        // Turn 0 was compacted down so the middle rule was omitted from transcript...
+        assert!(!transcript.contains("CRITICAL_MIDDLE_RULE: never commit .env"));
+        // ...and build_missing_persistent_memory_block rescues it verbatim!
+        let rescued = build_missing_persistent_memory_block(&history, &transcript, 24_000)
+            .expect("should rescue truncated CLAUDE.md reminder");
+        assert!(rescued.contains("CRITICAL_MIDDLE_RULE: never commit .env"));
     }
 }

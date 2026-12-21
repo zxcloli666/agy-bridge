@@ -157,4 +157,5 @@ pub enum AcpSessionEvent {
         used: u64,
         size: u64,
     },
+    CompactionDetected(String),
 }

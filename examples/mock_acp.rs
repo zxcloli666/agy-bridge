@@ -16,6 +16,7 @@ struct MockSession {
     system_prompt: String,
     turns: Vec<String>,
     mcp_url: Option<String>,
+    last_ctx: u64,
 }
 
 fn write_msg(out: &mut impl Write, val: &Value) {
@@ -165,6 +166,7 @@ async fn main() {
                         system_prompt: sys,
                         turns: Vec::new(),
                         mcp_url,
+                        last_ctx: 0,
                     },
                 );
 
@@ -196,6 +198,7 @@ async fn main() {
                     system_prompt: String::new(),
                     turns: vec!["resumed".to_string()],
                     mcp_url,
+                    last_ctx: 0,
                 });
                 write_msg(
                     &mut stdout,
@@ -219,6 +222,7 @@ async fn main() {
                         system_prompt: parent.system_prompt.clone(),
                         turns: parent.turns.clone(),
                         mcp_url: None,
+                        last_ctx: parent.last_ctx,
                     }
                 } else {
                     MockSession {
@@ -227,6 +231,7 @@ async fn main() {
                         system_prompt: String::new(),
                         turns: Vec::new(),
                         mcp_url: None,
+                        last_ctx: 0,
                     }
                 };
                 let (m, tl) = (forked.model.clone(), forked.thought_level.clone());
@@ -451,6 +456,63 @@ async fn main() {
                             }
                         }
                     }
+                } else if joined.contains("SIMULATE_MID_TURN_COMPACT_TOOL:") {
+                    // Simulate upstream agy auto-compacting mid-turn right before calling an MCP tool!
+                    write_msg(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "usage_update",
+                                    "used": 52_000,
+                                    "size": 500_000
+                                }
+                            }
+                        }),
+                    );
+                    if let Some(url) = mcp_url {
+                        let tool_name = joined
+                            .split("SIMULATE_MID_TURN_COMPACT_TOOL:")
+                            .nth(1)
+                            .unwrap_or("get_weather")
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("get_weather")
+                            .to_string();
+                        let resp = http
+                            .post(&url)
+                            .json(&json!({
+                                "jsonrpc": "2.0",
+                                "id": 103,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": tool_name,
+                                    "arguments": { "city": "Kyoto" }
+                                }
+                            }))
+                            .send()
+                            .await;
+                        if let Ok(r) = resp {
+                            if let Ok(val) = r.json::<Value>().await {
+                                let all_texts: String = val
+                                    .pointer("/result/content")
+                                    .and_then(|v| v.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|item| {
+                                                item.get("text").and_then(|t| t.as_str())
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                    })
+                                    .unwrap_or_else(|| "no-result".to_string());
+                                tool_output_summary = format!("MidTurnToolSaw: {all_texts}");
+                            }
+                        }
+                    }
                 } else if joined.contains("USE_TOOL:") {
                     if let Some(url) = mcp_url {
                         let tool_name = joined
@@ -547,8 +609,41 @@ async fn main() {
                     }
                 }
 
-                let cached = if turn_num > 1 { 9000 } else { 0 };
-                let input_toks = if turn_num > 1 { 150 } else { 10000 };
+                let prev_ctx = sessions.get(&sid).map(|s| s.last_ctx).unwrap_or(0);
+                let (cached, input_toks, usage_update_used) =
+                    if joined.contains("SIMULATE_HIGH_CONTEXT") {
+                        (440_000u64, 10_000u64, Some(450_000u64))
+                    } else if joined.contains("SIMULATE_AGY_COMPACT") {
+                        (50_000u64, 5_000u64, Some(55_000u64))
+                    } else if joined.contains("SIMULATE_MID_TURN_COMPACT_TOOL:") {
+                        (50_000u64, 8_000u64, Some(58_000u64))
+                    } else if prev_ctx > 0 {
+                        (prev_ctx, 150u64, Some(prev_ctx + 150))
+                    } else if turn_num > 1 {
+                        (9_000u64, 150u64, None)
+                    } else {
+                        (0u64, 10_000u64, None)
+                    };
+                if let Some(used_val) = usage_update_used {
+                    if let Some(s) = sessions.get_mut(&sid) {
+                        s.last_ctx = used_val;
+                    }
+                    write_msg(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "usage_update",
+                                    "used": used_val,
+                                    "size": 500_000
+                                }
+                            }
+                        }),
+                    );
+                }
                 write_msg(
                     &mut stdout,
                     &json!({
