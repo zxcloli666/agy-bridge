@@ -80,6 +80,10 @@ struct TurnBroker {
     pending_compaction_reinject: AtomicBool,
     /// True once instructions & memory were re-injected mid-turn after a compaction.
     reinjected_during_turn: AtomicBool,
+    /// Set when a mid-turn compaction reinjection had to be truncated to stay under `agy`'s
+    /// 10 KiB MCP inline spill limit, so the full `<restored_instructions_and_memory>` block
+    /// is still delivered verbatim on the next `session/prompt` turn.
+    deferred_full_memory_reinject: AtomicBool,
     /// Final observed context state written by `spawn_turn_driver` and persisted by `persist_completion`.
     final_context_tokens: AtomicU64,
     final_context_window_size: AtomicU64,
@@ -115,6 +119,7 @@ impl TurnBroker {
             initial_peak_context_tokens,
             pending_compaction_reinject: AtomicBool::new(false),
             reinjected_during_turn: AtomicBool::new(false),
+            deferred_full_memory_reinject: AtomicBool::new(false),
             final_context_tokens: AtomicU64::new(initial_peak_context_tokens),
             final_context_window_size: AtomicU64::new(0),
             needs_memory_reinject_after_turn: AtomicBool::new(false),
@@ -449,6 +454,7 @@ impl BridgeEngine {
                     }
                 }
                 engine.prune_stale_parked_turns();
+                prune_old_overflow_files();
             }
         });
     }
@@ -494,8 +500,10 @@ impl BridgeEngine {
         let extracted = extract_trailing_tool_results(&req.messages);
         if !extracted.tool_results.is_empty() {
             let mut matched_broker: Option<Arc<TurnBroker>> = None;
+            let mut matched_tids: HashSet<String> = HashSet::new();
             for (tid, _) in &extracted.tool_results {
                 if let Some((_, broker)) = self.parked_turns.remove(tid) {
+                    matched_tids.insert(tid.clone());
                     matched_broker = Some(broker);
                 }
             }
@@ -564,68 +572,106 @@ impl BridgeEngine {
                     None
                 };
 
-                let last_idx = extracted.tool_results.len() - 1;
-                for (idx, (tid, result)) in extracted.tool_results.into_iter().enumerate() {
-                    let mut mcp_res = self.convert_tool_result_to_mcp(&result).await;
-                    if idx == last_idx {
-                        if let Some(ref restored) = mid_turn_restored_memory {
-                            mcp_res.content.push(json!({
-                                "type": "text",
-                                "text": format!("\n\n{restored}")
+                let mut converted_results: Vec<(String, McpToolResult)> =
+                    Vec::with_capacity(extracted.tool_results.len());
+                for (tid, result) in extracted.tool_results {
+                    let mcp_res = self.convert_tool_result_to_mcp(&result).await;
+                    converted_results.push((tid, mcp_res));
+                }
+
+                // Prefer attaching mid-turn piggybacks (subagent `<task-notification>`, user
+                // interjections, compaction restore) to the smallest matched pending tool result
+                // so maximum inline space stays available under `agy`'s 10 KiB MCP spill limit!
+                let piggyback_idx = converted_results
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (tid, _))| matched_tids.contains(tid))
+                    .min_by_key(|(_, (_, res))| mcp_result_text_bytes(res))
+                    .map(|(i, _)| i)
+                    .unwrap_or_else(|| converted_results.len().saturating_sub(1));
+
+                let mut interjection_media: Vec<Value> = Vec::new();
+                for img in &extracted.interjection_images {
+                    match img {
+                        ImageSource::Base64 { media_type, data } => {
+                            interjection_media.push(json!({
+                                "type": "image",
+                                "data": data,
+                                "mimeType": media_type
                             }));
                         }
-                        if !extracted.system_notifications.is_empty() {
-                            let combined = extracted.system_notifications.join("\n\n");
-                            info!(
-                                session_id = %broker.agy_session_id,
-                                notification_bytes = combined.len(),
-                                "Delivering mid-turn system/subagent notification alongside MCP tool_result"
-                            );
-                            mcp_res.content.push(json!({
-                                "type": "text",
-                                "text": format!(
-                                    "\n\n<system_notification_during_tool_execution>\n{combined}\n</system_notification_during_tool_execution>"
-                                )
-                            }));
-                        }
-                        if !extracted.interjection_texts.is_empty() {
-                            let combined = extracted.interjection_texts.join("\n\n");
-                            info!(
-                                session_id = %broker.agy_session_id,
-                                interjection_bytes = combined.len(),
-                                "Delivering mid-turn user message alongside MCP tool_result"
-                            );
-                            mcp_res.content.push(json!({
-                                "type": "text",
-                                "text": format!(
-                                    "\n\n<user_message_during_tool_execution>\nThe user sent the following message while you were working. Before calling any further tools, immediately emit one brief natural acknowledgment sentence in the user's language confirming you saw it (e.g. that you'll handle/check it right now or right after finishing the current step), or answer directly if no tools are needed:\n{combined}\n</user_message_during_tool_execution>"
-                                )
-                            }));
-                        }
-                        for img in &extracted.interjection_images {
-                            match img {
-                                ImageSource::Base64 { media_type, data } => {
-                                    mcp_res.content.push(json!({
-                                        "type": "image",
-                                        "data": data,
-                                        "mimeType": media_type
-                                    }));
-                                }
-                                ImageSource::Url { url } => {
-                                    if let Ok((bytes, mime)) =
-                                        self.fetch_remote_media(url, "image/png").await
-                                    {
-                                        mcp_res.content.push(json!({
-                                            "type": "image",
-                                            "data": BASE64.encode(&bytes),
-                                            "mimeType": mime
-                                        }));
-                                    }
-                                }
+                        ImageSource::Url { url } => {
+                            if let Ok((bytes, mime)) =
+                                self.fetch_remote_media(url, "image/png").await
+                            {
+                                interjection_media.push(json!({
+                                    "type": "image",
+                                    "data": BASE64.encode(&bytes),
+                                    "mimeType": mime
+                                }));
                             }
                         }
                     }
-                    self.mcp.resolve_tool_call(&tid, mcp_res);
+                }
+
+                for (idx, (tid, mcp_res)) in converted_results.into_iter().enumerate() {
+                    let original_tool_bytes = mcp_result_text_bytes(&mcp_res);
+                    let built = if idx == piggyback_idx {
+                        if !extracted.system_notifications.is_empty() {
+                            let notif_bytes: usize =
+                                extracted.system_notifications.iter().map(String::len).sum();
+                            info!(
+                                session_id = %broker.agy_session_id,
+                                notifications = extracted.system_notifications.len(),
+                                notification_bytes = notif_bytes,
+                                tool_bytes = original_tool_bytes,
+                                "Delivering mid-turn system/subagent notification alongside MCP tool_result"
+                            );
+                        }
+                        if !extracted.interjection_texts.is_empty() {
+                            let interj_bytes: usize =
+                                extracted.interjection_texts.iter().map(String::len).sum();
+                            info!(
+                                session_id = %broker.agy_session_id,
+                                interjection_bytes = interj_bytes,
+                                "Delivering mid-turn user message alongside MCP tool_result"
+                            );
+                        }
+                        let mut b = assemble_spill_safe_mcp_result(
+                            mcp_res,
+                            Some(MidTurnPiggybacks {
+                                interjection_texts: &extracted.interjection_texts,
+                                system_notifications: &extracted.system_notifications,
+                                restored_memory: mid_turn_restored_memory.as_deref(),
+                            }),
+                            AGY_MCP_INLINE_SAFE_BYTES,
+                        );
+                        if b.restored_memory_truncated {
+                            broker
+                                .deferred_full_memory_reinject
+                                .store(true, Ordering::SeqCst);
+                            info!(
+                                session_id = %broker.agy_session_id,
+                                "Mid-turn restored memory exceeded 10 KiB MCP inline limit; delivered compact rules excerpt and scheduled full restore on next turn"
+                            );
+                        }
+                        b.result.content.append(&mut interjection_media);
+                        b
+                    } else {
+                        assemble_spill_safe_mcp_result(mcp_res, None, AGY_MCP_INLINE_SAFE_BYTES)
+                    };
+
+                    if built.spilled_any {
+                        let final_bytes = mcp_result_text_bytes(&built.result);
+                        info!(
+                            session_id = %broker.agy_session_id,
+                            tool_use_id = %tid,
+                            original_tool_bytes,
+                            final_inline_bytes = final_bytes,
+                            "Bounded MCP tool_result under 10 KiB to prevent opaque agy spill and keep notifications/preview inline"
+                        );
+                    }
+                    self.mcp.resolve_tool_call(&tid, built.result);
                 }
 
                 return Ok(ActiveTurnStream {
@@ -1658,9 +1704,11 @@ impl BridgeEngine {
                                         "Detected upstream agy auto-compaction at turn completion; arming instructions & memory restoration for next turn"
                                     );
                                 }
-                                let still_pending =
-                                    broker.pending_compaction_reinject.load(Ordering::SeqCst)
-                                        || drop_at_end;
+                                let still_pending = broker
+                                    .pending_compaction_reinject
+                                    .load(Ordering::SeqCst)
+                                    || broker.deferred_full_memory_reinject.load(Ordering::SeqCst)
+                                    || drop_at_end;
                                 let reinjected_mid_turn =
                                     broker.reinjected_during_turn.load(Ordering::SeqCst);
 
@@ -2309,6 +2357,580 @@ struct ExtractedToolResult {
     is_error: bool,
 }
 
+/// `agy` silently replaces any MCP `tools/call` text response larger than ~10 KiB (10,240 bytes)
+/// with an opaque zero-preview disk pointer (`The output was large and was saved to: .../output.txt`),
+/// which completely hides piggybacked `<task-notification>` subagent reports, mid-turn user
+/// interjections, and restored compaction rules. Keeping every MCP text payload safely under
+/// this ceiling guarantees notifications and tool previews always arrive inline.
+const AGY_MCP_INLINE_SAFE_BYTES: usize = 9_400;
+const OVERFLOW_DIR_NAME: &str = "agy-bridge-overflow";
+const OVERFLOW_MAX_AGE_SECS: u64 = 2 * 3600;
+
+struct MidTurnPiggybacks<'a> {
+    interjection_texts: &'a [String],
+    system_notifications: &'a [String],
+    restored_memory: Option<&'a str>,
+}
+
+struct SpillSafeMcpBuild {
+    result: McpToolResult,
+    restored_memory_truncated: bool,
+    spilled_any: bool,
+}
+
+fn overflow_dir() -> std::path::PathBuf {
+    #[cfg(unix)]
+    let base = std::path::PathBuf::from("/tmp");
+    #[cfg(not(unix))]
+    let base = std::env::temp_dir();
+    let canonical_base = std::fs::canonicalize(&base).unwrap_or(base);
+    canonical_base.join(OVERFLOW_DIR_NAME)
+}
+
+fn write_overflow_file(prefix: &str, content: &str) -> Option<String> {
+    let dir = overflow_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return None;
+    }
+    let filename = format!(
+        "{prefix}_{}.txt",
+        &Uuid::new_v4().simple().to_string()[..12]
+    );
+    let path = dir.join(filename);
+    if std::fs::write(&path, content).is_ok() {
+        Some(path.to_string_lossy().into_owned())
+    } else {
+        None
+    }
+}
+
+fn prune_old_overflow_files() {
+    let dir = overflow_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(OVERFLOW_MAX_AGE_SECS))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    for entry in entries.flatten() {
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                if let Ok(modified) = meta.modified() {
+                    if modified < cutoff {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn count_lines(s: &str) -> usize {
+    if s.is_empty() {
+        0
+    } else {
+        s.as_bytes().iter().filter(|&&b| b == b'\n').count() + usize::from(!s.ends_with('\n'))
+    }
+}
+
+fn mcp_result_text_bytes(res: &McpToolResult) -> usize {
+    res.content
+        .iter()
+        .filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("text"))
+        .filter_map(|v| v.get("text").and_then(|t| t.as_str()))
+        .map(str::len)
+        .sum()
+}
+
+fn compact_with_overflow_pointer(
+    text: &str,
+    max_bytes: usize,
+    label: &str,
+    overflow_prefix: &str,
+) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let total_bytes = text.len();
+    let total_lines = count_lines(text);
+    let saved_path = write_overflow_file(overflow_prefix, text);
+
+    let fallback_pointer = match &saved_path {
+        Some(path) => format!(
+            "\n... [omitted middle of {label} ({total_bytes} bytes, {total_lines} lines) to stay under upstream 10 KiB inline limit; full text saved to: {path} — call Read(file_path=\"{path}\", offset=1, limit=80) to inspect inline] ...\n"
+        ),
+        None => format!(
+            "\n... [omitted middle of {label} ({total_bytes} bytes, {total_lines} lines) to stay under upstream 10 KiB inline limit] ...\n"
+        ),
+    };
+
+    if max_bytes <= fallback_pointer.len() + 64 {
+        let head_budget = max_bytes.saturating_sub(fallback_pointer.len());
+        if head_budget >= 32 {
+            let head_end = utf8_floor_boundary(text, head_budget);
+            return format!("{}{fallback_pointer}", &text[..head_end]);
+        }
+        let end = utf8_floor_boundary(&fallback_pointer, max_bytes);
+        return fallback_pointer[..end].to_string();
+    }
+
+    let usable = max_bytes - fallback_pointer.len();
+    let head_target = (usable * 65) / 100;
+    let tail_target = usable - head_target;
+
+    let mut head_end = utf8_floor_boundary(text, head_target);
+    if let Some(nl) = text[..head_end].rfind('\n') {
+        if nl >= (head_target * 3) / 4 {
+            head_end = nl + 1;
+        }
+    }
+
+    let mut tail_start = utf8_ceil_boundary(text, text.len().saturating_sub(tail_target));
+    if let Some(nl) = text[tail_start..].find('\n') {
+        let snapped = tail_start + nl + 1;
+        if text.len().saturating_sub(snapped) >= (tail_target * 3) / 4 {
+            tail_start = snapped;
+        }
+    }
+
+    if tail_start <= head_end {
+        return text.to_string();
+    }
+
+    let head_lines = text[..head_end].bytes().filter(|&b| b == b'\n').count();
+    let tail_start_line = text[..tail_start].bytes().filter(|&b| b == b'\n').count() + 1;
+    let first_omitted_line = head_lines + 1;
+    let last_omitted_line = tail_start_line.saturating_sub(1).max(first_omitted_line);
+    let omitted_bytes = tail_start - head_end;
+
+    let detailed_pointer = match &saved_path {
+        Some(path) => format!(
+            "\n... [omitted {omitted_bytes} bytes (lines {first_omitted_line}..={last_omitted_line} of {total_lines}) of {label} to keep result inline; full {total_bytes}-byte text saved to: {path} — call Read(file_path=\"{path}\", offset={first_omitted_line}, limit=80) to read omitted lines inline] ...\n"
+        ),
+        None => format!(
+            "\n... [omitted {omitted_bytes} bytes (lines {first_omitted_line}..={last_omitted_line} of {total_lines}) of {label} to keep result inline] ...\n"
+        ),
+    };
+
+    let mut final_head_end = head_end;
+    let mut final_tail_start = tail_start;
+    let overhead = detailed_pointer.len();
+    if final_head_end + (text.len() - final_tail_start) + overhead > max_bytes {
+        let new_usable = max_bytes.saturating_sub(overhead);
+        let new_head = (new_usable * 65) / 100;
+        let new_tail = new_usable - new_head;
+        final_head_end = utf8_floor_boundary(text, new_head);
+        final_tail_start = utf8_ceil_boundary(text, text.len().saturating_sub(new_tail));
+    }
+
+    if final_tail_start <= final_head_end {
+        let end = utf8_floor_boundary(text, max_bytes);
+        return text[..end].to_string();
+    }
+
+    format!(
+        "{}{detailed_pointer}{}",
+        &text[..final_head_end],
+        &text[final_tail_start..]
+    )
+}
+
+/// Compacts an oversized mid-turn `<task-notification>` so ALL XML metadata tags (`<task-id>`,
+/// `<tool-use-id>`, `<output-file>`, `<status>`, `<summary>`, `<usage>`) remain 100% verbatim
+/// inline, only the `<result>` body is head+tail trimmed, and the full clean report text is
+/// saved to an overflow file for optional `Read(..., offset=..., limit=80)` inspection.
+fn compact_notification_for_mcp(notif: &str, max_bytes: usize) -> String {
+    if notif.len() <= max_bytes {
+        return notif.to_string();
+    }
+
+    if let Some(res_open_pos) = notif.find("<result>") {
+        let res_body_start = res_open_pos + "<result>".len();
+        if let Some(rel_close) = notif[res_body_start..].find("</result>") {
+            let res_body_end = res_body_start + rel_close;
+            let raw_prefix = &notif[..res_body_start];
+            let res_body = &notif[res_body_start..res_body_end];
+            let suffix = &notif[res_body_end..];
+
+            // Trim verbose boilerplate before `<task-notification>` to maximize inline `<result>` space
+            let compact_prefix = if let Some(tn_pos) = raw_prefix.find("<task-notification>") {
+                if tn_pos > 80 {
+                    format!(
+                        "[SYSTEM NOTIFICATION - NOT USER INPUT]\n{}",
+                        &raw_prefix[tn_pos..]
+                    )
+                } else {
+                    raw_prefix.to_string()
+                }
+            } else {
+                raw_prefix.to_string()
+            };
+
+            let envelope_len = compact_prefix.len() + suffix.len();
+            if envelope_len + 260 <= max_bytes {
+                let saved_path = write_overflow_file("notif", notif);
+                let total_bytes = notif.len();
+                let total_lines = count_lines(notif);
+                let body_start_line = notif[..res_body_start]
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count()
+                    + 1;
+                let body_budget = max_bytes - envelope_len;
+
+                if res_body.len() <= body_budget {
+                    return format!("{compact_prefix}{res_body}{suffix}");
+                }
+
+                let base_pointer = match &saved_path {
+                    Some(path) => format!(
+                        "\n... [omitted middle of subagent report ({total_bytes} bytes, {total_lines} lines) to keep notification inline; full clean report saved to: {path} — call Read(file_path=\"{path}\", offset={body_start_line}, limit=80) to read the rest inline (do not parse raw JSONL output-file)] ...\n"
+                    ),
+                    None => format!(
+                        "\n... [omitted middle of subagent report ({total_bytes} bytes, {total_lines} lines) to keep notification inline] ...\n"
+                    ),
+                };
+
+                if body_budget > base_pointer.len() + 64 {
+                    let usable = body_budget - base_pointer.len();
+                    let head_target = (usable * 65) / 100;
+                    let tail_target = usable - head_target;
+
+                    let mut head_end = utf8_floor_boundary(res_body, head_target);
+                    if let Some(nl) = res_body[..head_end].rfind('\n') {
+                        if nl >= (head_target * 3) / 4 {
+                            head_end = nl + 1;
+                        }
+                    }
+                    let mut tail_start =
+                        utf8_ceil_boundary(res_body, res_body.len().saturating_sub(tail_target));
+                    if let Some(nl) = res_body[tail_start..].find('\n') {
+                        let snapped = tail_start + nl + 1;
+                        if res_body.len().saturating_sub(snapped) >= (tail_target * 3) / 4 {
+                            tail_start = snapped;
+                        }
+                    }
+
+                    if tail_start > head_end {
+                        let head_newlines =
+                            res_body[..head_end].bytes().filter(|&b| b == b'\n').count();
+                        let tail_newlines = res_body[..tail_start]
+                            .bytes()
+                            .filter(|&b| b == b'\n')
+                            .count();
+                        let first_omitted_line = body_start_line + head_newlines;
+                        let last_omitted_line = (body_start_line + tail_newlines)
+                            .saturating_sub(1)
+                            .max(first_omitted_line);
+                        let omitted_bytes = tail_start - head_end;
+
+                        let detailed_pointer = match &saved_path {
+                            Some(path) => format!(
+                                "\n... [omitted {omitted_bytes} bytes (lines {first_omitted_line}..={last_omitted_line} of {total_lines}) of subagent report to keep notification inline; full clean report saved to: {path} — call Read(file_path=\"{path}\", offset={first_omitted_line}, limit=80) if you need the omitted lines] ...\n"
+                            ),
+                            None => format!(
+                                "\n... [omitted {omitted_bytes} bytes (lines {first_omitted_line}..={last_omitted_line} of {total_lines}) of subagent report to keep notification inline] ...\n"
+                            ),
+                        };
+
+                        let mut final_head_end = head_end;
+                        let mut final_tail_start = tail_start;
+                        if final_head_end
+                            + (res_body.len() - final_tail_start)
+                            + detailed_pointer.len()
+                            > body_budget
+                        {
+                            let new_usable = body_budget.saturating_sub(detailed_pointer.len());
+                            let new_head = (new_usable * 65) / 100;
+                            let new_tail = new_usable - new_head;
+                            final_head_end = utf8_floor_boundary(res_body, new_head);
+                            final_tail_start = utf8_ceil_boundary(
+                                res_body,
+                                res_body.len().saturating_sub(new_tail),
+                            );
+                        }
+
+                        if final_tail_start > final_head_end {
+                            return format!(
+                                "{compact_prefix}{}{detailed_pointer}{}{suffix}",
+                                &res_body[..final_head_end],
+                                &res_body[final_tail_start..]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    compact_with_overflow_pointer(notif, max_bytes, "system notification", "notif")
+}
+
+fn format_notifications_within_budget(notifs: &[String], max_bytes: usize) -> String {
+    const OPEN: &str = "<system_notification_during_tool_execution>\n";
+    const CLOSE: &str = "\n</system_notification_during_tool_execution>";
+    let wrapper_len = OPEN.len() + CLOSE.len();
+    if notifs.is_empty() || max_bytes <= wrapper_len + 16 {
+        return String::new();
+    }
+    let sep_total = 2 * notifs.len().saturating_sub(1);
+    let inner_budget = max_bytes.saturating_sub(wrapper_len + sep_total);
+
+    // Water-fill budget across notifications so short notices take exact space and
+    // multiple simultaneous subagent completions split remaining inline space fairly.
+    let mut allocs = vec![0usize; notifs.len()];
+    let mut remaining = inner_budget;
+    let mut undecided: Vec<usize> = (0..notifs.len()).collect();
+    while !undecided.is_empty() {
+        let share = remaining / undecided.len();
+        let mut settled_any = false;
+        let mut next_undecided = Vec::new();
+        for idx in undecided {
+            if notifs[idx].len() <= share {
+                allocs[idx] = notifs[idx].len();
+                remaining = remaining.saturating_sub(notifs[idx].len());
+                settled_any = true;
+            } else {
+                next_undecided.push(idx);
+            }
+        }
+        if !settled_any {
+            let count = next_undecided.len();
+            let base = remaining / count;
+            let extra = remaining % count;
+            for (pos, idx) in next_undecided.into_iter().enumerate() {
+                allocs[idx] = base + usize::from(pos < extra);
+            }
+            break;
+        }
+        undecided = next_undecided;
+    }
+
+    let formatted: Vec<String> = notifs
+        .iter()
+        .enumerate()
+        .map(|(i, n)| compact_notification_for_mcp(n, allocs[i]))
+        .collect();
+    format!("{OPEN}{}{CLOSE}", formatted.join("\n\n"))
+}
+
+fn format_interjection_block(combined: &str, max_bytes: usize) -> String {
+    const OPEN: &str = "<user_message_during_tool_execution>\nThe user sent the following message while you were working. Before calling any further tools, immediately emit one brief natural acknowledgment sentence in the user's language confirming you saw it (e.g. that you'll handle/check it right now or right after finishing the current step), or answer directly if no tools are needed:\n";
+    const CLOSE: &str = "\n</user_message_during_tool_execution>";
+    let wrapper_len = OPEN.len() + CLOSE.len();
+    if combined.is_empty() || max_bytes <= wrapper_len + 16 {
+        return String::new();
+    }
+    let inner_budget = max_bytes - wrapper_len;
+    let body = compact_with_overflow_pointer(combined, inner_budget, "user message", "user_msg");
+    format!("{OPEN}{body}{CLOSE}")
+}
+
+/// Assembles a spill-safe MCP `tools/call` response guaranteed to stay at or below `max_bytes`
+/// (`AGY_MCP_INLINE_SAFE_BYTES`, safely below `agy`'s ~10 KiB silent disk-spill cliff).
+/// Critical mid-turn user interjections and subagent `<task-notification>` messages are placed
+/// at the top and prioritized so they are NEVER buried in an opaque `steps/N/output.txt` file.
+fn assemble_spill_safe_mcp_result(
+    raw: McpToolResult,
+    piggy: Option<MidTurnPiggybacks<'_>>,
+    max_bytes: usize,
+) -> SpillSafeMcpBuild {
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut media_items: Vec<Value> = Vec::new();
+    for item in raw.content {
+        if item.get("type").and_then(|v| v.as_str()) == Some("text") {
+            if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                text_parts.push(t.to_string());
+            }
+        } else {
+            media_items.push(item);
+        }
+    }
+    let tool_text = text_parts.join("\n");
+
+    let interj_texts: &[String] = piggy.as_ref().map_or(&[], |p| p.interjection_texts);
+    let sys_notifs: &[String] = piggy.as_ref().map_or(&[], |p| p.system_notifications);
+    let restored_mem: Option<&str> = piggy.as_ref().and_then(|p| p.restored_memory);
+
+    let has_interj = !interj_texts.is_empty();
+    let has_notifs = !sys_notifs.is_empty();
+    let has_restored = restored_mem.is_some_and(|s| !s.is_empty());
+    let has_tool = !tool_text.is_empty();
+
+    let interj_combined = if has_interj {
+        interj_texts.join("\n\n")
+    } else {
+        String::new()
+    };
+
+    // Fast path: everything fits under `max_bytes` with zero truncation and zero overflow files!
+    let full_interj = if has_interj {
+        format_interjection_block(&interj_combined, usize::MAX)
+    } else {
+        String::new()
+    };
+    let full_notifs = if has_notifs {
+        format!(
+            "<system_notification_during_tool_execution>\n{}\n</system_notification_during_tool_execution>",
+            sys_notifs.join("\n\n")
+        )
+    } else {
+        String::new()
+    };
+    let full_restored = restored_mem.unwrap_or("");
+
+    let mut fast_sections: Vec<&str> = Vec::with_capacity(4);
+    if !full_interj.is_empty() {
+        fast_sections.push(&full_interj);
+    }
+    if !full_notifs.is_empty() {
+        fast_sections.push(&full_notifs);
+    }
+    if has_tool {
+        fast_sections.push(&tool_text);
+    }
+    if has_restored {
+        fast_sections.push(full_restored);
+    }
+    let fast_total_bytes: usize = fast_sections.iter().map(|s| s.len()).sum::<usize>()
+        + 2 * fast_sections.len().saturating_sub(1);
+
+    if fast_total_bytes <= max_bytes {
+        let joined = fast_sections.join("\n\n");
+        let mut content = Vec::with_capacity(1 + media_items.len());
+        content.push(json!({ "type": "text", "text": joined }));
+        content.extend(media_items);
+        return SpillSafeMcpBuild {
+            result: McpToolResult {
+                content,
+                is_error: raw.is_error,
+            },
+            restored_memory_truncated: false,
+            spilled_any: false,
+        };
+    }
+
+    // Budgeted path: keep total text strictly <= `max_bytes` while prioritizing critical signals!
+    if !has_interj && !has_notifs && !has_restored {
+        let preview = compact_with_overflow_pointer(&tool_text, max_bytes, "tool output", "tool");
+        let mut content = Vec::with_capacity(1 + media_items.len());
+        content.push(json!({ "type": "text", "text": preview }));
+        content.extend(media_items);
+        return SpillSafeMcpBuild {
+            result: McpToolResult {
+                content,
+                is_error: raw.is_error,
+            },
+            restored_memory_truncated: false,
+            spilled_any: true,
+        };
+    }
+
+    let section_count = usize::from(has_interj)
+        + usize::from(has_notifs)
+        + usize::from(has_tool)
+        + usize::from(has_restored);
+    let usable_total = max_bytes.saturating_sub(2 * section_count.saturating_sub(1));
+
+    let interj_need = full_interj.len();
+    let notif_need = full_notifs.len();
+    let tool_need = tool_text.len();
+    let restored_need = full_restored.len();
+
+    // Pass 1: priority base allocations (interjections & subagent notifications get lion's share)
+    let mut interj_alloc = if has_interj {
+        interj_need.min(2_400)
+    } else {
+        0
+    };
+    let mut tool_alloc = if has_tool { tool_need.min(1_600) } else { 0 };
+    let mut restored_alloc = if has_restored {
+        restored_need.min(2_000)
+    } else {
+        0
+    };
+    let mut notif_alloc = if has_notifs {
+        let avail_for_notifs =
+            usable_total.saturating_sub(interj_alloc + tool_alloc + restored_alloc);
+        notif_need.min(avail_for_notifs)
+    } else {
+        0
+    };
+
+    // Pass 2: distribute any leftover slack (e.g. a 98-byte nudge leaves ~7.6 KB for tool_text!)
+    let mut slack =
+        usable_total.saturating_sub(interj_alloc + notif_alloc + tool_alloc + restored_alloc);
+    for (alloc, need) in [
+        (&mut interj_alloc, interj_need),
+        (&mut notif_alloc, notif_need),
+        (&mut tool_alloc, tool_need),
+        (&mut restored_alloc, restored_need),
+    ] {
+        if slack == 0 {
+            break;
+        }
+        let want_more = need.saturating_sub(*alloc);
+        let give = want_more.min(slack);
+        *alloc += give;
+        slack -= give;
+    }
+
+    let mut sections: Vec<String> = Vec::with_capacity(section_count);
+    if has_interj && interj_alloc > 0 {
+        let s = format_interjection_block(&interj_combined, interj_alloc);
+        if !s.is_empty() {
+            sections.push(s);
+        }
+    }
+    if has_notifs && notif_alloc > 0 {
+        let s = format_notifications_within_budget(sys_notifs, notif_alloc);
+        if !s.is_empty() {
+            sections.push(s);
+        }
+    }
+    if has_tool && tool_alloc > 0 {
+        sections.push(compact_with_overflow_pointer(
+            &tool_text,
+            tool_alloc,
+            "tool output",
+            "tool",
+        ));
+    }
+    let mut restored_memory_truncated = false;
+    if has_restored && restored_alloc > 0 {
+        if full_restored.len() <= restored_alloc {
+            sections.push(full_restored.to_string());
+        } else {
+            restored_memory_truncated = true;
+            sections.push(compact_with_overflow_pointer(
+                full_restored,
+                restored_alloc,
+                "restored instructions & memory",
+                "restored_mem",
+            ));
+        }
+    }
+
+    let mut final_text = sections.join("\n\n");
+    if final_text.len() > max_bytes {
+        let end = utf8_floor_boundary(&final_text, max_bytes);
+        final_text.truncate(end);
+    }
+
+    let mut content = Vec::with_capacity(1 + media_items.len());
+    content.push(json!({ "type": "text", "text": final_text }));
+    content.extend(media_items);
+
+    SpillSafeMcpBuild {
+        result: McpToolResult {
+            content,
+            is_error: raw.is_error,
+        },
+        restored_memory_truncated,
+        spilled_any: true,
+    }
+}
+
 struct ExtractedTrailingToolTurn {
     tool_results: Vec<(String, ExtractedToolResult)>,
     interjection_texts: Vec<String>,
@@ -2316,12 +2938,116 @@ struct ExtractedTrailingToolTurn {
     system_notifications: Vec<String>,
 }
 
+/// Returns true when a `<system-reminder>` body or bare text carries a substantive automated
+/// subagent/background-task notification that must NEVER be stripped as a volatile reminder
+/// and must NEVER be misclassified as a human user interjection.
+fn is_important_system_notification(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("<task-notification")
+        || lower.contains("task-notification")
+        || lower.contains("<teammate-message")
+        || lower.contains("teammate-message")
+        || lower.contains("[system notification - not user input]")
+        || lower.contains("<task-id>")
+        || lower.contains("background agent")
+        || lower.contains("background task")
+        || lower.contains("subagent")
+}
+
+/// Extracts all `<tag>...</tag>` blocks from `input`, returning `(extracted_full_blocks, remainder)`.
+fn extract_xml_blocks(input: &str, open_tag: &str, close_tag: &str) -> (Vec<String>, String) {
+    let mut blocks = Vec::new();
+    let mut remainder = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find(open_tag) {
+        remainder.push_str(&rest[..start]);
+        let from_open = &rest[start..];
+        if let Some(rel_end) = from_open.find(close_tag) {
+            let block_end = rel_end + close_tag.len();
+            let block = from_open[..block_end].trim();
+            if !block.is_empty() {
+                blocks.push(block.to_string());
+            }
+            rest = &from_open[block_end..];
+        } else {
+            // Unclosed tag: keep as block rather than silently dropping it
+            let block = from_open.trim();
+            if !block.is_empty() {
+                blocks.push(block.to_string());
+            }
+            rest = "";
+            break;
+        }
+    }
+    remainder.push_str(rest);
+    (blocks, remainder)
+}
+
+/// Separates a `role: "user"` text block sent alongside `tool_result` into:
+/// - `system_notifs`: subagent `<task-notification>`, `<teammate-message>`, or
+///   `[SYSTEM NOTIFICATION - NOT USER INPUT]` notices (whether bare or inside `<system-reminder>`),
+/// - `user_interjection`: genuine human text typed mid-turn (with routine volatile
+///   `<system-reminder>` tags stripped).
+fn partition_user_text_block(text: &str) -> (Vec<String>, Option<String>) {
+    let mut system_notifs: Vec<String> = Vec::new();
+    let mut outside = String::with_capacity(text.len());
+    let mut rest = text;
+
+    while let Some(start) = rest.find("<system-reminder>") {
+        outside.push_str(&rest[..start]);
+        let after_open = &rest[start + "<system-reminder>".len()..];
+        if let Some(end) = after_open.find("</system-reminder>") {
+            let inner = after_open[..end].trim();
+            if !inner.is_empty() && is_important_system_notification(inner) {
+                system_notifs.push(inner.to_string());
+            }
+            rest = &after_open[end + "</system-reminder>".len()..];
+        } else {
+            let inner = after_open.trim();
+            if !inner.is_empty() && is_important_system_notification(inner) {
+                system_notifs.push(inner.to_string());
+            }
+            rest = "";
+            break;
+        }
+    }
+    outside.push_str(rest);
+
+    let (task_blocks, rem1) =
+        extract_xml_blocks(&outside, "<task-notification>", "</task-notification>");
+    system_notifs.extend(task_blocks);
+    let (mate_blocks, rem2) =
+        extract_xml_blocks(&rem1, "<teammate-message>", "</teammate-message>");
+    system_notifs.extend(mate_blocks);
+
+    let trimmed = rem2.trim();
+    if trimmed.is_empty() {
+        return (system_notifs, None);
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let is_automated_trailer = lower.starts_with("[system notification - not user input]")
+        || lower.starts_with("full transcript available at:")
+        || lower.starts_with("read the output file to retrieve the result:");
+    if is_automated_trailer {
+        if let Some(last) = system_notifs.last_mut() {
+            last.push('\n');
+            last.push_str(trimmed);
+        } else {
+            system_notifs.push(trimmed.to_string());
+        }
+        return (system_notifs, None);
+    }
+
+    (system_notifs, Some(trimmed.to_string()))
+}
+
 /// Scans all trailing non-assistant turns (starting from `find_delta_split_index`) so we capture:
 /// 1) Every `tool_result` block belonging to the suspended MCP turn,
 /// 2) Any real user text/image interjection sent alongside or immediately after the `tool_result`
 ///    (e.g. a queued follow-up message typed in Claude Desktop while a tool was running), AND
-/// 3) Any trailing `role: "system"` notifications (e.g. Claude Desktop's `<task-notification>`
-///    delivering a completed background subagent's report mid-turn!).
+/// 3) Any trailing `role: "system"` OR `role: "user"` automated notifications (e.g. Claude Desktop's
+///    `<task-notification>` delivering a completed background subagent's report mid-turn!).
 fn extract_trailing_tool_results(messages: &[Message]) -> ExtractedTrailingToolTurn {
     let mut out = ExtractedTrailingToolTurn {
         tool_results: Vec::new(),
@@ -2362,24 +3088,10 @@ fn extract_trailing_tool_results(messages: &[Message]) -> ExtractedTrailingToolT
                     ));
                 }
                 ContentBlock::Text { text, .. } => {
-                    // Strip routine volatile `<system-reminder>` wrappers from user interjections,
-                    // while preserving any embedded `<task-notification>` / subagent completion notices!
-                    let cleaned = strip_system_reminders(&text);
-                    let trimmed = cleaned.trim();
-                    if !trimmed.is_empty() {
-                        out.interjection_texts.push(trimmed.to_string());
-                    } else {
-                        let lower = text.to_ascii_lowercase();
-                        if lower.contains("task-notification")
-                            || lower.contains("teammate-message")
-                            || lower.contains("background agent")
-                            || lower.contains("subagent")
-                        {
-                            let raw_trimmed = text.trim();
-                            if !raw_trimmed.is_empty() {
-                                out.system_notifications.push(raw_trimmed.to_string());
-                            }
-                        }
+                    let (notifs, user_text) = partition_user_text_block(&text);
+                    out.system_notifications.extend(notifs);
+                    if let Some(interj) = user_text {
+                        out.interjection_texts.push(interj);
                     }
                 }
                 ContentBlock::Image { source, .. } => {
@@ -2593,11 +3305,19 @@ fn build_bridge_system_prompt(
                 .iter()
                 .find(|t| matches!(t.name.as_str(), "Agent" | "Task"))
                 .map(|t| t.name.as_str());
+            let has_list_agents = tools.iter().any(|t| t.name == "ListAgents");
             let orchestrator_rule = if is_structured_json {
                 String::new()
             } else if let Some(agent_tool) = agent_tool_name {
+                let list_agents_note = if has_list_agents {
+                    format!(
+                        " Note: `ListAgents` lists separate peer chat sessions, NOT your background `{agent_tool}` subagents."
+                    )
+                } else {
+                    String::new()
+                };
                 format!(
-                    " Act as an orchestrator by default: proactively delegate multi-file codebase exploration, context/log gathering, test/CI verification, code reviews, and independent subtasks to subagents via MCP tool `{agent_tool}` (running independent `{agent_tool}` calls in parallel) so your main context stays lean and fast; handle trivial 1-2 step lookups directly."
+                    " Act as an orchestrator by default: proactively delegate multi-file codebase exploration, context/log gathering, test/CI verification, code reviews, and independent subtasks to subagents via MCP tool `{agent_tool}` (running independent `{agent_tool}` calls in parallel) so your main context stays lean and fast; handle trivial 1-2 step lookups directly. Background `{agent_tool}` subagents deliver results via `<task-notification>` (as a new turn or inside `<system_notification_during_tool_execution>` alongside a tool result) — always read and incorporate every `<task-notification>` immediately and never assume a subagent hung if its notification already arrived.{list_agents_note}"
                 )
             } else {
                 String::new()
@@ -2878,6 +3598,16 @@ fn build_budgeted_history_transcript(
 
     let recent_start = history_msgs.len().saturating_sub(RECENT_HISTORY_TURNS);
 
+    let turn_has_subagent_notification = |msg: &Message| -> bool {
+        msg.content.into_blocks().iter().any(|b| match b {
+            ContentBlock::Text { text, .. } => {
+                let lower = text.to_ascii_lowercase();
+                lower.contains("<task-notification") || lower.contains("<teammate-message")
+            }
+            _ => false,
+        })
+    };
+
     // Pass 1: Compact oversized tool calls & tool results in older turns while keeping all prose intact
     let pass1: Vec<String> = history_msgs
         .iter()
@@ -2899,13 +3629,45 @@ fn build_budgeted_history_transcript(
         );
     }
 
-    // Pass 2: Also compact giant tool outputs in recent turns and very long text in older turns
+    // Pass 1.5: Compact giant tool outputs in recent turns and oversized non-notification text
+    // in older turns while preserving subagent `<task-notification>` reports nearly verbatim.
+    let pass1_5: Vec<String> = history_msgs
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            if idx < recent_start {
+                let text_cap = if turn_has_subagent_notification(m) {
+                    Some(16_000)
+                } else {
+                    Some(8_000)
+                };
+                render_history_turn(m, Some(800), Some(600), text_cap)
+            } else {
+                render_history_turn(m, Some(4_000), Some(1_500), None)
+            }
+        })
+        .collect();
+    if wrapper_overhead + pass1_5.iter().map(String::len).sum::<usize>() <= max_bytes {
+        return (
+            assemble(&pass1_5),
+            (0..history_msgs.len()).collect(),
+            original_bytes,
+            0,
+        );
+    }
+
+    // Pass 2: Tighter compaction while still giving `<task-notification>` subagent reports a generous cap
     let pass2: Vec<String> = history_msgs
         .iter()
         .enumerate()
         .map(|(idx, m)| {
             if idx < recent_start {
-                render_history_turn(m, Some(600), Some(500), Some(3_000))
+                let text_cap = if turn_has_subagent_notification(m) {
+                    Some(10_000)
+                } else {
+                    Some(3_000)
+                };
+                render_history_turn(m, Some(600), Some(500), text_cap)
             } else {
                 render_history_turn(m, Some(4_000), Some(1_500), None)
             }
@@ -3007,6 +3769,34 @@ fn strip_system_reminders(input: &str) -> String {
         if let Some(end) = after_start.find("</system-reminder>") {
             rest = &after_start[end + "</system-reminder>".len()..];
         } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Like `strip_system_reminders`, but preserves `<system-reminder>` blocks that carry
+/// substantive subagent / background-task notifications (`<task-notification>`, `<teammate-message>`)
+/// so distinct subagent completion turns never collide in `compute_messages_hash`.
+fn strip_volatile_system_reminders(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("<system-reminder>") {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + "<system-reminder>".len()..];
+        if let Some(end) = after_start.find("</system-reminder>") {
+            let inner = &after_start[..end];
+            if is_important_system_notification(inner) {
+                let full_end = start + "<system-reminder>".len() + end + "</system-reminder>".len();
+                out.push_str(&rest[start..full_end]);
+            }
+            rest = &after_start[end + "</system-reminder>".len()..];
+        } else {
+            if is_important_system_notification(after_start) {
+                out.push_str(&rest[start..]);
+            }
             rest = "";
             break;
         }
@@ -3457,7 +4247,7 @@ pub fn compute_messages_hash(system_hash: &str, messages: &[Message]) -> String 
         for block in msg.content.into_blocks() {
             match block {
                 ContentBlock::Text { text, .. } => {
-                    let cleaned = strip_system_reminders(&text);
+                    let cleaned = strip_volatile_system_reminders(&text);
                     let trimmed = cleaned.trim();
                     if !trimmed.is_empty() {
                         if !merged_text.is_empty() {
@@ -4748,5 +5538,333 @@ mod tests {
         let rescued = build_missing_persistent_memory_block(&history, &transcript, 24_000)
             .expect("should rescue truncated CLAUDE.md reminder");
         assert!(rescued.contains("CRITICAL_MIDDLE_RULE: never commit .env"));
+    }
+
+    #[test]
+    fn spill_safe_mcp_keeps_large_subagent_notification_and_tool_output_inline() {
+        // Exact Step 26 regression: 15 KB Bash `find` output + 11 KB `<task-notification>` report
+        let big_bash_output = (0..300)
+            .map(|i| format!("/Users/dev/project/src/module_{i:03}/handler.rs"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(big_bash_output.len() > 13_000);
+
+        let report_body = format!(
+            "### Summary\nHEAD_MARKER_DESKTOP_MOBILE\n{}\nTAIL_MARKER_INSTALLER_CLI\n",
+            "Detailed codebase finding line with file path and behavior notes.\n".repeat(160)
+        );
+        let big_notif = format!(
+            "[SYSTEM NOTIFICATION - NOT USER INPUT]\n\
+             This is an automated background-task event, NOT a message from the user.\n\
+             Do NOT interpret this as user acknowledgement, confirmation, or response to any pending question.\n\n\
+             <task-notification>\n\
+             <task-id>ad7c474a54c6f943e</task-id>\n\
+             <tool-use-id>toolu_a004efa8ea35423e8a4d0cbb</tool-use-id>\n\
+             <output-file>/private/tmp/claude-501/tasks/ad7c474a54c6f943e.output</output-file>\n\
+             <status>completed</status>\n\
+             <summary>Agent \"Explore Desktop and Mobile\" finished</summary>\n\
+             <result>\n{report_body}</result>\n\
+             <usage><subagent_tokens>97330</subagent_tokens></usage>\n\
+             </task-notification>"
+        );
+        assert!(big_notif.len() > 10_500);
+
+        let raw = McpToolResult {
+            content: vec![json!({ "type": "text", "text": big_bash_output })],
+            is_error: false,
+        };
+        let built = assemble_spill_safe_mcp_result(
+            raw,
+            Some(MidTurnPiggybacks {
+                interjection_texts: &[],
+                system_notifications: std::slice::from_ref(&big_notif),
+                restored_memory: None,
+            }),
+            AGY_MCP_INLINE_SAFE_BYTES,
+        );
+
+        assert!(built.spilled_any);
+        assert!(!built.restored_memory_truncated);
+        assert_eq!(built.result.content.len(), 1);
+        let inline_text = built.result.content[0]["text"].as_str().unwrap();
+        assert!(
+            inline_text.len() <= AGY_MCP_INLINE_SAFE_BYTES,
+            "MCP text ({} bytes) MUST stay <= {} to prevent opaque agy 10 KiB spill",
+            inline_text.len(),
+            AGY_MCP_INLINE_SAFE_BYTES
+        );
+        // Subagent notification appears at the very top with all XML metadata + head & tail intact!
+        let notif_pos = inline_text
+            .find("<system_notification_during_tool_execution>")
+            .expect("notification wrapper must be present");
+        let bash_pos = inline_text
+            .find("/Users/dev/project/src/module_000/handler.rs")
+            .expect("bash output head must be present");
+        assert!(
+            notif_pos < bash_pos,
+            "notification must precede tool output for immediate visibility"
+        );
+        assert!(inline_text.contains("<task-id>ad7c474a54c6f943e</task-id>"));
+        assert!(inline_text.contains("<status>completed</status>"));
+        assert!(inline_text.contains("Explore Desktop and Mobile"));
+        assert!(inline_text.contains("HEAD_MARKER_DESKTOP_MOBILE"));
+        assert!(inline_text.contains("TAIL_MARKER_INSTALLER_CLI"));
+        assert!(inline_text.contains("<usage><subagent_tokens>97330</subagent_tokens></usage>"));
+        assert!(inline_text.contains("agy-bridge-overflow/notif_"));
+        assert!(inline_text.contains("agy-bridge-overflow/tool_"));
+
+        // Verify the saved overflow file actually contains the full untruncated notification!
+        let notif_path = inline_text
+            .split("full clean report saved to: ")
+            .nth(1)
+            .unwrap()
+            .split(" — ")
+            .next()
+            .unwrap();
+        let saved =
+            std::fs::read_to_string(notif_path).expect("saved notification file must exist");
+        assert_eq!(saved, big_notif);
+        let _ = std::fs::remove_file(notif_path);
+    }
+
+    #[test]
+    fn spill_safe_mcp_handles_multiple_simultaneous_subagent_notifications_and_deferred_compaction()
+    {
+        let mk_notif = |id: &str, title: &str| {
+            format!(
+                "<task-notification>\n<task-id>{id}</task-id>\n<status>completed</status>\n<summary>{title}</summary>\n<result>\nSTART_{id}\n{}\nEND_{id}\n</result>\n</task-notification>",
+                "Finding line for subagent analysis report.\n".repeat(170)
+            )
+        };
+        let n1 = mk_notif("agent_one", "Agent Backend finished");
+        let n2 = mk_notif("agent_two", "Agent Desktop finished");
+        let raw = McpToolResult {
+            content: vec![
+                json!({ "type": "text", "text": "short bash ok" }),
+                json!({ "type": "image", "data": "AAAA", "mimeType": "image/png" }),
+            ],
+            is_error: false,
+        };
+        let big_restored = format!(
+            "<restored_instructions_and_memory>{}</restored_instructions_and_memory>",
+            "RULE_LINE ".repeat(3_500)
+        );
+
+        let built = assemble_spill_safe_mcp_result(
+            raw,
+            Some(MidTurnPiggybacks {
+                interjection_texts: &["проверь оба отчёта".to_string()],
+                system_notifications: &[n1, n2],
+                restored_memory: Some(&big_restored),
+            }),
+            AGY_MCP_INLINE_SAFE_BYTES,
+        );
+
+        assert!(built.spilled_any);
+        assert!(built.restored_memory_truncated);
+        assert_eq!(built.result.content.len(), 2); // 1 combined text + 1 preserved image
+        assert_eq!(built.result.content[1]["type"], "image");
+        let txt = built.result.content[0]["text"].as_str().unwrap();
+        assert!(txt.len() <= AGY_MCP_INLINE_SAFE_BYTES);
+        assert!(txt.contains("проверь оба отчёта"));
+        assert!(txt.contains("<task-id>agent_one</task-id>"));
+        assert!(txt.contains("<task-id>agent_two</task-id>"));
+        assert!(txt.contains("START_agent_one"));
+        assert!(txt.contains("START_agent_two"));
+        assert!(txt.contains("short bash ok"));
+    }
+
+    #[test]
+    fn extract_trailing_tool_results_classifies_bare_and_wrapped_task_notifications() {
+        // Case 1: bare `<task-notification>` + trailer in `role: "user"` MUST go to system_notifications (NOT interjection)
+        let msgs_bare = vec![
+            Message {
+                role: "assistant".into(),
+                content: MessageContent::Blocks(vec![ContentBlock::ToolUse {
+                    id: "toolu_1".into(),
+                    name: "Bash".into(),
+                    input: json!({"command": "ls"}),
+                    cache_control: None,
+                }]),
+            },
+            Message {
+                role: "user".into(),
+                content: MessageContent::Blocks(vec![
+                    ContentBlock::ToolResult {
+                        tool_use_id: "toolu_1".into(),
+                        content: Some(ToolResultContent::Text("ok".into())),
+                        is_error: Some(false),
+                        cache_control: None,
+                    },
+                    ContentBlock::Text {
+                        text: "<task-notification>\n<task-id>t1</task-id>\n<status>completed</status>\n<result>All good</result>\n</task-notification>\nFull transcript available at: /tmp/t1.output".into(),
+                        cache_control: None,
+                    },
+                ]),
+            },
+        ];
+        let r1 = extract_trailing_tool_results(&msgs_bare);
+        assert!(r1.interjection_texts.is_empty());
+        assert_eq!(r1.system_notifications.len(), 1);
+        assert!(r1.system_notifications[0].contains("<task-id>t1</task-id>"));
+
+        // Case 2: `<system-reminder>` wrapping `<task-notification>` PLUS a real user interjection in the same block!
+        let msgs_mixed = vec![
+            Message {
+                role: "assistant".into(),
+                content: MessageContent::Blocks(vec![ContentBlock::ToolUse {
+                    id: "toolu_2".into(),
+                    name: "Read".into(),
+                    input: json!({"file_path": "a.rs"}),
+                    cache_control: None,
+                }]),
+            },
+            Message {
+                role: "user".into(),
+                content: MessageContent::Blocks(vec![
+                    ContentBlock::ToolResult {
+                        tool_use_id: "toolu_2".into(),
+                        content: Some(ToolResultContent::Text("fn main() {}".into())),
+                        is_error: Some(false),
+                        cache_control: None,
+                    },
+                    ContentBlock::Text {
+                        text: "<system-reminder>routine date reminder</system-reminder>\n\
+                               <system-reminder>[SYSTEM NOTIFICATION - NOT USER INPUT]\n<task-notification><task-id>t2</task-id><status>completed</status></task-notification></system-reminder>\n\
+                               проверь ещё Desktop!"
+                            .into(),
+                        cache_control: None,
+                    },
+                ]),
+            },
+        ];
+        let r2 = extract_trailing_tool_results(&msgs_mixed);
+        assert_eq!(r2.system_notifications.len(), 1);
+        assert!(r2.system_notifications[0].contains("<task-id>t2</task-id>"));
+        assert!(!r2.system_notifications[0].contains("routine date reminder"));
+        assert_eq!(
+            r2.interjection_texts,
+            vec!["проверь ещё Desktop!".to_string()]
+        );
+
+        // Case 3: `compute_messages_hash` distinguishes distinct `<task-notification>` turns wrapped in `<system-reminder>`
+        let sys = compute_system_hash("Claude", None);
+        let h_a = compute_messages_hash(
+            &sys,
+            &[Message {
+                role: "user".into(),
+                content: MessageContent::Text(
+                    "<system-reminder><task-notification><task-id>A</task-id></task-notification></system-reminder>".into(),
+                ),
+            }],
+        );
+        let h_b = compute_messages_hash(
+            &sys,
+            &[Message {
+                role: "user".into(),
+                content: MessageContent::Text(
+                    "<system-reminder><task-notification><task-id>B</task-id></task-notification></system-reminder>".into(),
+                ),
+            }],
+        );
+        assert_ne!(h_a, h_b);
+    }
+
+    #[test]
+    fn bootstrap_history_compaction_preserves_subagent_task_notification_reports() {
+        let mut history = Vec::new();
+        history.push(Message {
+            role: "user".into(),
+            content: MessageContent::Text(format!(
+                "Initial goal.\n<system-reminder>{}</system-reminder>",
+                "boilerplate_rule_line ".repeat(2_000)
+            )),
+        });
+        // Add 3 completed 9 KB subagent `<task-notification>` turns early in history
+        for n in 1..=3 {
+            history.push(Message {
+                role: "user".into(),
+                content: MessageContent::Text(format!(
+                    "<system-reminder><task-notification><task-id>sub_{n}</task-id><status>completed</status><result>\n{}\nSUBAGENT_{n}_MIDDLE_FACT\n{}\n</result></task-notification></system-reminder>",
+                    "agent finding head line 1234567890.\n".repeat(120),
+                    "agent finding tail line 1234567890.\n".repeat(120),
+                )),
+            });
+            history.push(Message {
+                role: "assistant".into(),
+                content: MessageContent::Text(format!("Received report {n}")),
+            });
+        }
+        // Add 30 heavy tool turns afterwards so total exceeds 200 KB
+        for i in 0..30 {
+            history.push(Message {
+                role: "assistant".into(),
+                content: MessageContent::Blocks(vec![ContentBlock::ToolUse {
+                    id: format!("tu_{i}"),
+                    name: "Bash".into(),
+                    input: json!({"command": format!("cat file_{i}.txt")}),
+                    cache_control: None,
+                }]),
+            });
+            history.push(Message {
+                role: "user".into(),
+                content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                    tool_use_id: format!("tu_{i}"),
+                    content: Some(ToolResultContent::Text(
+                        "verbose_tool_output_line_1234567890\n".repeat(150),
+                    )),
+                    is_error: Some(false),
+                    cache_control: None,
+                }]),
+            });
+        }
+
+        let (transcript, _, original_bytes, omitted) =
+            build_budgeted_history_transcript(&history, 118_000);
+        assert!(original_bytes > 200_000);
+        assert!(transcript.len() <= 118_000);
+        assert_eq!(omitted, 0);
+        for n in 1..=3 {
+            assert!(
+                transcript.contains(&format!("SUBAGENT_{n}_MIDDLE_FACT")),
+                "Subagent {n} report middle must survive cold-start history compaction"
+            );
+        }
+    }
+
+    #[test]
+    fn bridge_system_prompt_clarifies_agent_notifications_and_list_agents_distinction() {
+        let mk_tool = |name: &str| ToolDefinition {
+            kind: None,
+            name: name.to_string(),
+            description: None,
+            input_schema: Some(json!({"type": "object"})),
+            cache_control: None,
+        };
+        let desktop_tools = vec![mk_tool("Bash"), mk_tool("Agent"), mk_tool("ListAgents")];
+        let (append_desktop, _) = build_bridge_system_prompt(
+            "You are Claude Code.",
+            &desktop_tools,
+            Some("agybridge_12345678"),
+            false,
+            None,
+            false,
+            true,
+        );
+        assert!(append_desktop.contains("<task-notification>"));
+        assert!(append_desktop.contains("`ListAgents` lists separate peer chat sessions"));
+
+        let cli_tools = vec![mk_tool("Bash"), mk_tool("Agent")];
+        let (append_cli, _) = build_bridge_system_prompt(
+            "You are Claude Code.",
+            &cli_tools,
+            Some("agybridge_12345678"),
+            false,
+            None,
+            false,
+            true,
+        );
+        assert!(append_cli.contains("<task-notification>"));
+        assert!(!append_cli.contains("ListAgents"));
     }
 }

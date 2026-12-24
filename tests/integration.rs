@@ -1445,3 +1445,109 @@ async fn test_upstream_agy_compaction_restores_system_and_memory_cross_turn_and_
         "Mid-turn tool_result must immediately restore system instructions & memory, got: {text5b}"
     );
 }
+
+#[tokio::test]
+async fn test_mid_turn_large_subagent_notification_stays_inline_under_10kb() {
+    let srv = TestServer::start(None).await;
+    let tools = json!([{
+        "name": "Bash",
+        "description": "Run shell command",
+        "input_schema": {
+            "type": "object",
+            "properties": { "command": { "type": "string" } },
+            "required": ["command"]
+        }
+    }]);
+
+    // Step 1: Trigger suspended tool_use
+    let r1: Value = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 1024,
+            "tools": tools,
+            "messages": [{"role": "user", "content": "USE_TOOL:Bash check pay dir"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1["stop_reason"], "tool_use", "unexpected r1: {r1}");
+    let tool_block = r1["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["type"] == "tool_use")
+        .expect("missing tool_use block")
+        .clone();
+    let tool_use_id = tool_block["id"].as_str().unwrap().to_string();
+
+    // Step 2: Deliver a 15 KB Bash tool_result PLUS an 11 KB trailing `role: "system"`
+    // `<task-notification>` (exact shape Claude Desktop sends when a background subagent
+    // completes mid-turn!). Bridge must keep total MCP response <= 9,400 bytes so `agy`
+    // never hides the subagent report behind an opaque `steps/N/output.txt` disk spill.
+    let big_bash_output = (0..300)
+        .map(|i| format!("/Users/dev/project/Internal/pay/src/file_{i:03}.rs"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let big_subagent_notif = format!(
+        "[SYSTEM NOTIFICATION - NOT USER INPUT]\n\
+         This is an automated background-task event, NOT a message from the user.\n\n\
+         <task-notification>\n\
+         <task-id>ad7c474a54c6f943e</task-id>\n\
+         <tool-use-id>toolu_agent_3</tool-use-id>\n\
+         <output-file>/private/tmp/claude-501/tasks/ad7c474a54c6f943e.output</output-file>\n\
+         <status>completed</status>\n\
+         <summary>Agent \"Explore Desktop and Mobile\" finished</summary>\n\
+         <result>\nDESKTOP_REPORT_HEAD\n{}\nDESKTOP_REPORT_TAIL\n</result>\n\
+         <usage><subagent_tokens>97330</subagent_tokens></usage>\n\
+         </task-notification>",
+        "Verified desktop deep link and STAR paywall finding.\n".repeat(200)
+    );
+    assert!(big_bash_output.len() > 14_000);
+    assert!(big_subagent_notif.len() > 10_500);
+
+    let r2: Value = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 8192,
+            "tools": tools,
+            "messages": [
+                {"role": "user", "content": "USE_TOOL:Bash check pay dir"},
+                {"role": "assistant", "content": [tool_block]},
+                {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": tool_use_id,
+                    "content": big_bash_output
+                }]},
+                {"role": "system", "content": big_subagent_notif}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r2["stop_reason"], "end_turn", "unexpected r2: {r2}");
+    let reply = r2["content"][0]["text"].as_str().unwrap();
+    let mcp_payload = reply.strip_prefix("Tool returned: ").unwrap_or(reply);
+    assert!(
+        mcp_payload.len() <= 9_400,
+        "MCP tool payload ({} bytes) must stay <= 9,400 bytes to stay inline in agy",
+        mcp_payload.len()
+    );
+    assert!(
+        mcp_payload.contains("<system_notification_during_tool_execution>")
+            && mcp_payload.contains("<task-id>ad7c474a54c6f943e</task-id>")
+            && mcp_payload.contains("<status>completed</status>")
+            && mcp_payload.contains("DESKTOP_REPORT_HEAD")
+            && mcp_payload.contains("DESKTOP_REPORT_TAIL"),
+        "Model must receive subagent completion notification inline, got: {mcp_payload}"
+    );
+}
